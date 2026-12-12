@@ -1453,7 +1453,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.02", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.2", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 124, (p.stdout, p.stderr))
@@ -1507,7 +1507,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.02", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.2", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 19, (p.stdout, p.stderr))
@@ -2061,7 +2061,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.02", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.2", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 124, (p.stdout, p.stderr))
@@ -3173,7 +3173,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.02", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.2", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 124, (p.stdout, p.stderr))
