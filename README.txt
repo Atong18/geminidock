@@ -92,11 +92,13 @@ gemini-app-run 使用说明（纯后台派发版）
    - 父目录已连但池内槽位全忙：在超时范围内等待空闲槽位释放后自动续派（全程 0 弹窗）；
    - 父目录已连但历史上从未建过挂载会话：默认退 13（绝不静默弹窗），提示一次性运行 `prepare-pool --dir <父目录> [--count N]` 预建槽位（或显式加 `--allow-folder-menu`）。
 4. 为何不直接写 plist 书签：
-   `user1_connected_folders_bookmarks` 存的是带 `com.apple.app-sandbox.read-write` HMAC 签名的 Security-Scoped Bookmark，外部进程生成的书签无法通过 Gemini 进程签名校验；且 `ConnectedFolderServiceImpl` 运行时缓存在内存，外写 plist 既不热加载又会在下次保存时被覆盖。
+   `<user_alias>_connected_folders_bookmarks`（如 `user1_connected_folders_bookmarks`、`user3_connected_folders_bookmarks`）存的是带 `com.apple.app-sandbox.read-write` HMAC 签名的 Security-Scoped Bookmark，外部进程生成的书签无法通过 Gemini 进程签名校验；且 `ConnectedFolderServiceImpl` 运行时缓存在内存，外写 plist 既不热加载又会在下次保存时被覆盖。
 
 五、状态目录与测试环境变量
 --------------------------------------------------------------------------------
 - `GEMINI_APP_RUN_STATE_DIR`：状态文件与派发锁目录（默认 `/tmp/gemini-app-run-state`）
 - `GEMINI_APP_RUN_PLIST`：覆盖读取的 plist 路径（测试用）
+- `GEMINI_APP_RUN_ACCOUNT_CONFIG`：覆盖读取的 `account_config` 路径（多账号解析/测试用）
+- `GEMINI_APP_RUN_USER_ALIAS`：强制指定 Gemini 账号别名（如 `user3`，覆盖 `account_config` 自动检测）
 - `GEMINI_APP_RUN_HELPER_BIN`：覆盖 helper 可执行文件路径（测试用）
 - `GEMINI_APP_RUN_ALLOW_OPEN_PANEL=1`：允许未命中父目录时走一次性 open-panel

@@ -1713,6 +1713,9 @@ def cmd_check(_args) -> int:
         print(data.get("message", "状态正常"))
         print("  辅助功能权限: 已授权")
         print(f"  Gemini.app: {'运行中' if data.get('gemini_running') else '已安装（未运行，派活时将后台启动）'}")
+        active_user = data.get("active_user_alias")
+        if active_user:
+            print(f"  当前账号: {active_user}")
         connected = data.get("connected_folders") or []
         print(f"  已连接目录数: {len(connected)}")
         rec = data.get("recommended_roots") or {}
@@ -1990,6 +1993,9 @@ def cmd_resolve_mount(args) -> int:
         return code if code != 0 else 1
     mode = data.get("folder_mode", "unconnected")
     mount_dir = data.get("mount_dir", "")
+    active_user = data.get("active_user_alias")
+    if active_user:
+        print(f"当前账号: {active_user}")
     print(f"目标目录: {data.get('target_dir', target)}")
     print(f"匹配方式: {mode}")
     print(f"挂载目录: {mount_dir or '（无，需先预连父目录）'}")

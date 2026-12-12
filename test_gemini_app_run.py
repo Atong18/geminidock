@@ -4,6 +4,7 @@ gemini-app-run 后台派发与父目录匹配单元测试。
 全程使用临时 plist / 临时状态目录 / 假 helper，不碰真实 Gemini.app、不改 ~/.claude。
 """
 
+import base64
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -527,6 +528,9 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_TIMING_FILE",
             "GEMINI_APP_QUALITY_GATE",
             "GEMINI_APP_BRIEF_FIRST_LINE",
+            "GEMINI_APP_RUN_PLIST",
+            "GEMINI_APP_RUN_ACCOUNT_CONFIG",
+            "GEMINI_APP_RUN_USER_ALIAS",
         ):
             env.pop(k, None)
         if extra:
@@ -537,6 +541,59 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         if not self.log_file.exists():
             return []
         return [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    @staticmethod
+    def _encode_pb_varint(value):
+        out = bytearray()
+        while True:
+            b = value & 0x7F
+            value >>= 7
+            if value:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _encode_pb_len_field(cls, field_num, payload):
+        tag = cls._encode_pb_varint((field_num << 3) | 2)
+        return tag + cls._encode_pb_varint(len(payload)) + payload
+
+    @classmethod
+    def _encode_account_config(cls, active_alias=None, stored_aliases=(), extra_bytes=b""):
+        buf = bytearray(extra_bytes)
+        if active_alias is not None:
+            buf.extend(cls._encode_pb_len_field(4, active_alias.encode("utf-8")))
+        for alias in stored_aliases:
+            acct_msg = cls._encode_pb_len_field(1, alias.encode("utf-8")) + b"\x10\x02"
+            buf.extend(cls._encode_pb_len_field(6, acct_msg))
+        return bytes(buf)
+
+    @staticmethod
+    def _make_macos_bookmarks(paths):
+        jxa = r'''
+ObjC.import('Foundation');
+function run(argv) {
+  var out = {};
+  for (var i = 0; i < argv.length; i++) {
+    var p = argv[i];
+    var url = $.NSURL.fileURLWithPath(p);
+    var err = Ref();
+    var data = url.bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(0, $(), $(), err);
+    if (!data || data.isNil()) {
+      throw new Error("bookmark failed for " + p);
+    }
+    out[p] = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
+  }
+  return JSON.stringify(out);
+}
+'''
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, "--", *[str(p) for p in paths]],
+            capture_output=True, text=True, check=True,
+        )
+        raw_map = json.loads(res.stdout)
+        return {k: base64.b64decode(v) for k, v in raw_map.items()}
 
     def test_native_helper_resolve_mount_with_test_plist(self):
         """原生编译后的 gemini-ax-helper resolve-mount 正确解析最深父目录、精确匹配与未连接拒绝。"""
@@ -556,6 +613,8 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             }, f)
 
         env = dict(os.environ, GEMINI_APP_RUN_PLIST=str(plist_path))
+        env.pop("GEMINI_APP_RUN_ACCOUNT_CONFIG", None)
+        env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
         # 1) 命中更深父目录 deeper_a（优先于 parent_a）
         p1 = subprocess.run(
             [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
@@ -582,6 +641,157 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         d3 = json.loads(p3.stdout.strip())
         self.assertEqual(d3["folder_mode"], "unconnected")
         self.assertEqual(d3["mount_dir"], "")
+
+    def test_native_helper_multi_account_active_user_isolation(self):
+        """多账号 plist 下按 account_config 的 active_user_alias 精确读取当前账号书签，不串读其他账号目录。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        bms = self._make_macos_bookmarks([self.parent_a, self.deeper_a, self.unconnected])
+        plist_path = self.root / "multi_account.plist"
+        with open(plist_path, "wb") as f:
+            plistlib.dump({
+                # 模拟真实多账号场景：user1 无已连目录，user2 与 user3 各自有不同已连目录
+                "user2_connected_folders_bookmarks": {
+                    "UUID-U2-DEEPER": bms[str(self.deeper_a)],
+                    "UUID-U2-OTHER": bms[str(self.unconnected)],
+                },
+                "user3_connected_folders_bookmarks": {
+                    "UUID-U3-PARENT": bms[str(self.parent_a)],
+                },
+            }, f)
+
+        cfg_user3 = self.root / "account_config_user3"
+        cfg_user3.write_bytes(self._encode_account_config("user3", ("user1", "user2", "user3")))
+        base_env = dict(os.environ, GEMINI_APP_RUN_PLIST=str(plist_path))
+        base_env.pop("GEMINI_APP_RUN_ACCOUNT_CONFIG", None)
+        base_env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+
+        # 1) 当前登录 user3：命中 user3 的 parent_a，不误用 user2 更深的 deeper_a，也不泄露 user2 的 unconnected
+        env_u3 = dict(base_env, GEMINI_APP_RUN_ACCOUNT_CONFIG=str(cfg_user3))
+        r1 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env_u3, capture_output=True, text=True, check=True,
+        )
+        d1 = json.loads(r1.stdout.strip())
+        self.assertEqual(d1["active_user_alias"], "user3")
+        self.assertEqual(d1["folder_mode"], "parent")
+        self.assertEqual(d1["mount_dir"], str(self.parent_a))
+        self.assertEqual(d1["connected_folders"], [str(self.parent_a)])
+
+        r2 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.unconnected)],
+            env=env_u3, capture_output=True, text=True, check=True,
+        )
+        d2 = json.loads(r2.stdout.strip())
+        self.assertEqual(d2["active_user_alias"], "user3")
+        self.assertEqual(d2["folder_mode"], "unconnected")
+
+        # 2) 当前登录 user1（无任何已连目录键）：严格返回空，不串读 user2/user3
+        cfg_user1 = self.root / "account_config_user1"
+        cfg_user1.write_bytes(self._encode_account_config("user1", ("user1", "user2", "user3")))
+        env_u1 = dict(base_env, GEMINI_APP_RUN_ACCOUNT_CONFIG=str(cfg_user1))
+        r3 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env_u1, capture_output=True, text=True, check=True,
+        )
+        d3 = json.loads(r3.stdout.strip())
+        self.assertEqual(d3["active_user_alias"], "user1")
+        self.assertEqual(d3["folder_mode"], "unconnected")
+        self.assertEqual(d3["connected_folders"], [])
+
+        # 3) 环境变量 GEMINI_APP_RUN_USER_ALIAS 显式覆盖 account_config
+        env_override = dict(env_u3, GEMINI_APP_RUN_USER_ALIAS="user2")
+        r4 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env_override, capture_output=True, text=True, check=True,
+        )
+        d4 = json.loads(r4.stdout.strip())
+        self.assertEqual(d4["active_user_alias"], "user2")
+        self.assertEqual(d4["folder_mode"], "parent")
+        self.assertEqual(d4["mount_dir"], str(self.deeper_a))
+
+    def test_native_helper_multi_account_fallback_without_account_config(self):
+        """account_config 缺失、损坏或未指定时，回退扫描 plist 中所有 *_connected_folders_bookmarks 键。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        bms = self._make_macos_bookmarks([self.parent_a])
+        plist_path = self.root / "only_user3.plist"
+        with open(plist_path, "wb") as f:
+            plistlib.dump({
+                "user3_connected_folders_bookmarks": {
+                    "UUID-U3-PARENT": bms[str(self.parent_a)],
+                },
+            }, f)
+
+        base_env = dict(os.environ, GEMINI_APP_RUN_PLIST=str(plist_path))
+        base_env.pop("GEMINI_APP_RUN_ACCOUNT_CONFIG", None)
+        base_env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+
+        # 1) 仅设 GEMINI_APP_RUN_PLIST（未指定 account_config）：不读宿主机真实 account_config，直接回退扫描
+        r1 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        d1 = json.loads(r1.stdout.strip())
+        self.assertNotIn("active_user_alias", d1)
+        self.assertEqual(d1["folder_mode"], "parent")
+        self.assertEqual(d1["mount_dir"], str(self.parent_a))
+
+        # 2) GEMINI_APP_RUN_ACCOUNT_CONFIG 指向不存在文件：安全回退
+        env_missing = dict(base_env, GEMINI_APP_RUN_ACCOUNT_CONFIG=str(self.root / "does_not_exist"))
+        r2 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env_missing, capture_output=True, text=True, check=True,
+        )
+        d2 = json.loads(r2.stdout.strip())
+        self.assertEqual(d2["folder_mode"], "parent")
+        self.assertEqual(d2["mount_dir"], str(self.parent_a))
+
+        # 3) GEMINI_APP_RUN_ACCOUNT_CONFIG 内容截断/损坏：不崩溃，安全回退
+        bad_cfg = self.root / "corrupt_account_config"
+        bad_cfg.write_bytes(b"\x22\x10short")
+        env_corrupt = dict(base_env, GEMINI_APP_RUN_ACCOUNT_CONFIG=str(bad_cfg))
+        r3 = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env_corrupt, capture_output=True, text=True, check=True,
+        )
+        d3 = json.loads(r3.stdout.strip())
+        self.assertEqual(d3["folder_mode"], "parent")
+        self.assertEqual(d3["mount_dir"], str(self.parent_a))
+
+    def test_native_helper_account_config_protobuf_wire_types(self):
+        """account_config 解析器兼容 varint/fixed64/fixed32 未知字段以及重复 field 4（last-one-wins）。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        bms = self._make_macos_bookmarks([self.parent_a, self.deeper_a])
+        plist_path = self.root / "wire_types.plist"
+        with open(plist_path, "wb") as f:
+            plistlib.dump({
+                "user1_connected_folders_bookmarks": {"U1": bms[str(self.deeper_a)]},
+                "user3_connected_folders_bookmarks": {"U3": bms[str(self.parent_a)]},
+            }, f)
+
+        # field 1 (varint=300), field 2 (fixed64), first field 4="user1", field 5 (fixed32), second field 4="user3"
+        extra = (
+            self._encode_pb_varint((1 << 3) | 0) + self._encode_pb_varint(300)
+            + self._encode_pb_varint((2 << 3) | 1) + (b"\x01" * 8)
+            + self._encode_pb_len_field(4, b"user1")
+            + self._encode_pb_varint((5 << 3) | 5) + (b"\x02" * 4)
+        )
+        cfg = self.root / "account_config_wire"
+        cfg.write_bytes(self._encode_account_config("user3", ("user1", "user3"), extra_bytes=extra))
+
+        env = dict(
+            os.environ,
+            GEMINI_APP_RUN_PLIST=str(plist_path),
+            GEMINI_APP_RUN_ACCOUNT_CONFIG=str(cfg),
+        )
+        env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+        r = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a)],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        d = json.loads(r.stdout.strip())
+        self.assertEqual(d["active_user_alias"], "user3")
+        self.assertEqual(d["mount_dir"], str(self.parent_a))
+        self.assertEqual(d["connected_folders"], [str(self.parent_a)])
 
     def test_parent_mount_prompt_uses_relative_subdir_path(self):
         """命中预连父目录时，prompt 携带子目录相对路径与工作目录范围，且 foreground_sec=0。"""

@@ -137,10 +137,12 @@ except Exception:
     print("  [WARN] 无法解析 Gemini.app 已连接文件夹")
     sys.exit(0)
 folders = d.get("connected_folders") or []
+alias = d.get("active_user_alias") or ""
+acct_tag = f"（账号 {alias}）" if alias else ""
 if folders:
-    print(f"  [OK]   Gemini.app 已连接 {len(folders)} 个目录: {', '.join(folders)}")
+    print(f"  [OK]   Gemini.app{acct_tag} 已连接 {len(folders)} 个目录: {', '.join(folders)}")
 else:
-    print("  [WARN] Gemini.app 尚未连接任何项目父目录（请在 Gemini App「设置 → 任务 → 关联的文件夹」添加）")
+    print(f"  [WARN] Gemini.app{acct_tag} 尚未连接任何项目父目录（请在 Gemini App「设置 → 任务 → 关联的文件夹」添加）")
 PY
 fi
 

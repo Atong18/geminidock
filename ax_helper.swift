@@ -13,8 +13,9 @@ import Foundation
 
 let kGeminiBundleID = "com.google.GeminiMacOS" // 依据: /Applications/Gemini.app/Contents/Info.plist CFBundleIdentifier; 实测: v1.153.4.1690 一致
 let kGeminiAppPath = "/Applications/Gemini.app" // 依据: 本机安装路径; 实测: 存在且可执行
-let kDefaultPlistRelPath = "Library/Preferences/com.google.GeminiMacOS.plist" // 依据: Gemini.app UserDefaults 域 com.google.GeminiMacOS; 实测: 含 user1_connected_folders_bookmarks
-let kConnectedFoldersPlistKey = "user1_connected_folders_bookmarks" // 依据: 实测读取 plist 与二进制字符串确认的已连接文件夹书签键; 未验证: 多账号时是否变为 user2_*
+let kDefaultPlistRelPath = "Library/Preferences/com.google.GeminiMacOS.plist" // 依据: Gemini.app UserDefaults 域 com.google.GeminiMacOS; 实测: 按账号别名存 <user_alias>_connected_folders_bookmarks
+let kDefaultAccountConfigRelPath = "Library/Application Support/com.google.GeminiMacOS/account_config" // 依据: Gemini.app argo.auth.AccountManagerConfig protobuf; 实测: field 4 为 active_user_alias（如 user1/user2/user3）
+let kConnectedFoldersPlistKeySuffix = "_connected_folders_bookmarks" // 依据: 实测多账号 plist 确认按账号别名分键存储 (<user_alias>_connected_folders_bookmarks)
 let kRecommendedRoots: [String] = { // 依据: 默认推荐父目录，可用 GEMINI_APP_RUN_PARENT_ROOTS 覆盖
     if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PARENT_ROOTS"], !raw.isEmpty {
         let parts = raw.split { $0 == ":" || $0 == "," }.map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -73,6 +74,7 @@ struct JSONResult: Codable {
     var gemini_running: Bool?
     var gemini_installed: Bool?
     var connected_folders: [String]?
+    var active_user_alias: String?
     var recommended_roots: [String: Bool]?
     var backup_skipped: Bool?
     var conv_id: String?
@@ -153,12 +155,126 @@ func isPath(_ targetCanonical: String, under rootCanonical: String) -> Bool {
     return targetCanonical.hasPrefix(prefix)
 }
 
-func readAuthorizedConnectedFolders() -> [String] {
+func accountConfigPath() -> String? {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_ACCOUNT_CONFIG"] {
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : canonicalPath(trimmed)
+    }
+    if let customPlist = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"],
+       !customPlist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // 测试或自定义 plist 未显式指定 GEMINI_APP_RUN_ACCOUNT_CONFIG 时，不读取宿主机真实 account_config，避免跨环境串扰
+        return nil
+    }
+    return NSHomeDirectory() + "/" + kDefaultAccountConfigRelPath
+}
+
+func readProtobufVarint(_ bytes: [UInt8], offset: inout Int) -> UInt64? {
+    var result: UInt64 = 0
+    var shift: UInt64 = 0
+    while offset < bytes.count {
+        let byte = bytes[offset]
+        offset += 1
+        if shift == 63 && byte > 1 {
+            return nil
+        }
+        result |= UInt64(byte & 0x7F) << shift
+        if (byte & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+        if shift > 63 {
+            return nil
+        }
+    }
+    return nil
+}
+
+/// 解析 Gemini.app `account_config`（protobuf `argo.auth.AccountManagerConfig`）中的 field 4 (`active_user_alias`)。
+func parseActiveUserAliasFromAccountConfigData(_ data: Data) -> String? {
+    let bytes = [UInt8](data)
+    var offset = 0
+    var activeAlias: String? = nil
+
+    while offset < bytes.count {
+        guard let tag = readProtobufVarint(bytes, offset: &offset) else { return nil }
+        let fieldNumber = tag >> 3
+        let wireType = tag & 0x7
+        guard fieldNumber > 0 else { return nil }
+
+        switch wireType {
+        case 0: // varint
+            guard readProtobufVarint(bytes, offset: &offset) != nil else { return nil }
+        case 1: // 64-bit
+            guard bytes.count - offset >= 8 else { return nil }
+            offset += 8
+        case 2: // length-delimited
+            guard let lenU64 = readProtobufVarint(bytes, offset: &offset),
+                  lenU64 <= UInt64(bytes.count - offset) else { return nil }
+            let len = Int(lenU64)
+            let start = offset
+            offset += len
+            if fieldNumber == 4 {
+                if len == 0 {
+                    activeAlias = nil
+                } else {
+                    guard let raw = String(bytes: bytes[start..<offset], encoding: .utf8) else { return nil }
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty,
+                          trimmed == raw,
+                          trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E }) else {
+                        return nil
+                    }
+                    activeAlias = trimmed
+                }
+            }
+        case 5: // 32-bit
+            guard bytes.count - offset >= 4 else { return nil }
+            offset += 4
+        default:
+            return nil
+        }
+    }
+    return activeAlias
+}
+
+func resolveActiveUserAlias() -> String? {
+    if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_USER_ALIAS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !raw.isEmpty {
+        return raw
+    }
+    if let cfgPath = accountConfigPath(),
+       let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+       let alias = parseActiveUserAliasFromAccountConfigData(data) {
+        return alias
+    }
+    return nil
+}
+
+func connectedFolderBookmarkDicts(in dict: NSDictionary, activeUserAlias: String?) -> [[String: Data]] {
+    if let alias = activeUserAlias, !alias.isEmpty {
+        let key = alias + kConnectedFoldersPlistKeySuffix
+        if let bms = dict[key] as? [String: Data] {
+            return [bms]
+        }
+        return []
+    }
+    var out: [[String: Data]] = []
+    let keys = (dict.allKeys as? [String] ?? []).sorted()
+    for key in keys {
+        let isBookmarkKey = (key.count > kConnectedFoldersPlistKeySuffix.count && key.hasSuffix(kConnectedFoldersPlistKeySuffix))
+            || key == "connected_folders_bookmarks"
+        guard isBookmarkKey, let bms = dict[key] as? [String: Data] else { continue }
+        out.append(bms)
+    }
+    return out
+}
+
+func readAuthorizedConnectedFolders(activeUserAlias: String? = resolveActiveUserAlias()) -> [String] {
     let path = plistPath()
     guard let dict = NSDictionary(contentsOfFile: path) else { return [] }
     var paths: Set<String> = []
 
-    if let bms = dict[kConnectedFoldersPlistKey] as? [String: Data] {
+    for bms in connectedFolderBookmarkDicts(in: dict, activeUserAlias: activeUserAlias) {
         for (_, data) in bms {
             var isStale = false
             if let url = try? URL(
@@ -1560,7 +1676,8 @@ if cmd == "resolve-mount" {
         emitAndExit(JSONResult(ok: false, code: 2, error: "resolve-mount 需要 --dir 参数"))
     }
     let absDir = canonicalPath(targetDir)
-    let connected = readAuthorizedConnectedFolders()
+    let activeUserAlias = resolveActiveUserAlias()
+    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     if let best = findBestConnectedRoot(targetCanonical: absDir, roots: connected) {
         let mode = (best == absDir) ? "exact" : "parent"
         emitAndExit(JSONResult(
@@ -1571,6 +1688,7 @@ if cmd == "resolve-mount" {
             mount_dir: best,
             target_dir: absDir,
             connected_folders: connected,
+            active_user_alias: activeUserAlias,
             recommended_roots: recommendedRootsStatus(connected: connected)
         ))
     }
@@ -1582,6 +1700,7 @@ if cmd == "resolve-mount" {
         mount_dir: "",
         target_dir: absDir,
         connected_folders: connected,
+        active_user_alias: activeUserAlias,
         recommended_roots: recommendedRootsStatus(connected: connected)
     ))
 }
@@ -1753,7 +1872,8 @@ let trusted = AXIsProcessTrusted()
 if cmd == "check" {
     let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
     let running = getGeminiApp() != nil
-    let connected = readAuthorizedConnectedFolders()
+    let activeUserAlias = resolveActiveUserAlias()
+    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     let recStatus = recommendedRootsStatus(connected: connected)
     if !trusted {
         emitAndExit(JSONResult(
@@ -1764,6 +1884,7 @@ if cmd == "check" {
             gemini_running: running,
             gemini_installed: installed,
             connected_folders: connected,
+            active_user_alias: activeUserAlias,
             recommended_roots: recStatus
         ))
     }
@@ -1776,6 +1897,7 @@ if cmd == "check" {
         gemini_running: running,
         gemini_installed: installed,
         connected_folders: connected,
+        active_user_alias: activeUserAlias,
         recommended_roots: recStatus
     ))
 }
@@ -1855,7 +1977,8 @@ if cmd == "connect-folder" {
         emitAndExit(JSONResult(ok: false, code: 2, error: "目标目录不存在：\(absDir)"))
     }
 
-    let connected = readAuthorizedConnectedFolders()
+    let activeUserAlias = resolveActiveUserAlias()
+    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     if connected.contains(absDir) {
         emitAndExit(JSONResult(
             ok: true,
@@ -1865,7 +1988,8 @@ if cmd == "connect-folder" {
             mount_dir: absDir,
             target_dir: absDir,
             foreground_sec: 0.0,
-            connected_folders: connected
+            connected_folders: connected,
+            active_user_alias: activeUserAlias
         ))
     }
 
@@ -1877,7 +2001,8 @@ if cmd == "connect-folder" {
         folder_mode: "unconnected",
         target_dir: absDir,
         foreground_sec: 0.0,
-        connected_folders: connected
+        connected_folders: connected,
+        active_user_alias: activeUserAlias
     ))
 }
 
