@@ -21,8 +21,8 @@
 ## 2. 安装核心程序
 
 ```bash
-git clone https://github.com/hejingzhouai/gemini-app-kit.git
-cd gemini-app-kit
+git clone https://github.com/hejingzhouai/geminidock.git
+cd geminidock
 bash install.sh --add-path
 ```
 
@@ -34,7 +34,7 @@ bash install.sh --add-path
 | `--add-path` | 自动将 `~/.local/bin` 写入 `~/.zshrc` / `~/.bash_profile` / `~/.config/fish/config.fish` |
 | `--skip-check` | 安装结束后跳过 `gemini-app-run check` |
 | `--no-compile` | 在 `arm64` 下跳过重编直接复用预编译副本（Intel `x86_64` 下自动忽略） |
-| `--prefix <dir>` | 自定义安装目录（默认 `~/.local/share/gemini-app-kit`） |
+| `--prefix <dir>` | 自定义安装目录（默认 `~/.local/share/geminidock`） |
 
 ### 彻底规避 Gatekeeper 拦截（「Apple 无法验证 gemini-ax-helper」）
 
@@ -52,7 +52,7 @@ macOS 的 TCC 机制不仅校验 `gemini-ax-helper`，更关键的是校验**发
 终端一键打开授权页与 Finder：
 ```bash
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-open -R ~/.local/share/gemini-app-kit/gemini-ax-helper
+open -R ~/.local/share/geminidock/gemini-ax-helper
 ```
 
 先将 Finder 中选中的 `gemini-ax-helper` 拖进「辅助功能」列表并开启开关，再按你的使用场景勾选对应宿主应用：
@@ -79,7 +79,7 @@ open -R ~/.local/share/gemini-app-kit/gemini-ax-helper
 
 随时可运行体检脚本确认当前终端/宿主对应的实际应用名与权限状态：
 ```bash
-bash ~/.local/share/gemini-app-kit/scripts/doctor.sh
+bash ~/.local/share/geminidock/scripts/doctor.sh
 ```
 
 ---
@@ -106,7 +106,7 @@ Gemini App 把已连接目录保存为带 HMAC 签名的沙箱书签（Security-
 ```bash
 gemini-app-run prepare-pool --dir ~/projects --count 2
 gemini-app-run pool-status
-bash ~/.local/share/gemini-app-kit/scripts/doctor.sh
+bash ~/.local/share/geminidock/scripts/doctor.sh
 ```
 
 ---

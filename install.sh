@@ -5,13 +5,13 @@ DRY_RUN=0
 SKIP_CHECK=0
 NO_COMPILE=0
 ADD_PATH=0
-INSTALL_DIR="${GEMINI_APP_KIT_DIR:-$HOME/.local/share/gemini-app-kit}"
+INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
   cat <<'EOF'
 用法 / Usage: bash install.sh [OPTIONS]
 
-将 gemini-app-kit 安装到 ~/.local/share/gemini-app-kit，并创建 ~/.local/bin/gemini-app-run 软链。
+将 GeminiDock 安装到 ~/.local/share/geminidock，并创建 ~/.local/bin/gemini-app-run 软链。
 支持 Apple Silicon (arm64) 与 Intel (x86_64) Mac，兼容 macOS 13+ 与系统自带 Python 3.9+。
 
 选项 / Options:
@@ -19,7 +19,7 @@ usage() {
   --skip-check     安装结束后跳过 gemini-app-run check 自检
   --no-compile     即使检测到 swiftc 也跳过重编（仅限 arm64）
   --add-path       若 ~/.local/bin 不在 PATH 中，自动追加到当前 shell 配置文件
-  --prefix <dir>   自定义安装目录（默认 ~/.local/share/gemini-app-kit）
+  --prefix <dir>   自定义安装目录（默认 ~/.local/share/geminidock）
   -h, --help       显示帮助
 EOF
 }
@@ -49,8 +49,9 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
+DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== gemini-app-kit 安装 ==="
+echo "=== GeminiDock 安装 ==="
 
 # 1. 系统与架构检查（macOS + Apple Silicon / Intel）
 OS_NAME="$(uname -s)"
@@ -198,13 +199,14 @@ detect_shell_rc() {
 }
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] 将创建软链: $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
+  echo "[dry-run] 将创建软链: $DOCK_LINK 与 $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
   echo "[dry-run] 验证命令行入口: $SCRIPT_DIR/gemini-app-run --help"
   "$SCRIPT_DIR/gemini-app-run" --help >/dev/null
   echo "✓ [dry-run] gemini-app-run --help 正常"
 else
   ln -sf "$INSTALL_DIR/gemini-app-run" "$BIN_LINK"
-  echo "✓ 已安装命令软链: $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
+  ln -sf "$INSTALL_DIR/gemini-app-run" "$DOCK_LINK"
+  echo "✓ 已安装命令软链: $DOCK_LINK 与 $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
   if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     SHELL_RC="$(detect_shell_rc)"
     SH_NAME="$(basename "${SHELL:-/bin/zsh}")"
@@ -216,7 +218,7 @@ else
     if [[ "$ADD_PATH" -eq 1 ]]; then
       mkdir -p "$(dirname "$SHELL_RC")"
       if ! grep -Fq "$BIN_DIR" "$SHELL_RC" 2>/dev/null && ! grep -Fq '.local/bin' "$SHELL_RC" 2>/dev/null; then
-        printf '\n# gemini-app-kit\n%s\n' "$PATH_LINE" >> "$SHELL_RC"
+        printf '\n# GeminiDock\n%s\n' "$PATH_LINE" >> "$SHELL_RC"
         echo "✓ 已将 ~/.local/bin 写入 ${SHELL_RC}（重启终端或执行 source ${SHELL_RC} 生效）"
       fi
     else

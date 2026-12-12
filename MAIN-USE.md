@@ -21,7 +21,7 @@
   bash setup-mcp.sh
   ```
   脚本会自动完成：
-  1. 在 `~/.local/share/gemini-app-kit/mcp-gateway` 安装 `supergateway` 与 `@wonderwhy-er/desktop-commander`。
+  1. 在 `~/.local/share/geminidock/mcp-gateway` 安装 `supergateway` 与 `@wonderwhy-er/desktop-commander`。
   2. 生成 `0600` 权限随机 Bearer Key（`apikey`）。
   3. 写入带 **JSON Schema 清洗** 的 `dc-nohint.mjs`（保留 17 个核心终端/文件工具、压缩至 ~9.6KB，剔除 `$schema` / `additionalProperties` / `anyOf` / 空 `{}`，彻底解决 Gemini App `RegisterDevice code=13` 报错）。
   4. 生成 `run-gateway.sh` 与 stdio 桥接脚本 `dc-bridge.sh`（可用于 Gemini App 主窗口「自定义 → 关联应用 → 连接器 → 自定义 → 本地 MCP」）。

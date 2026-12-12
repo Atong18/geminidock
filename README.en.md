@@ -1,8 +1,8 @@
 [简体中文](README.md) | **English**
 
-# gemini-app-kit
+# GeminiDock
 
-[![macOS CI](https://github.com/hejingzhouai/gemini-app-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/gemini-app-kit/actions/workflows/ci.yml)
+[![macOS CI](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)
 [![Platform: macOS 13+](https://img.shields.io/badge/macOS-13%2B%20(Apple%20Silicon%20%26%20Intel)-000000?logo=apple&logoColor=white)](docs/setup.md)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(Zero%20Deps)-3776AB?logo=python&logoColor=white)](docs/setup.md)
 [![Swift AX Helper](https://img.shields.io/badge/Swift-Native%20AX%20API-F05138?logo=swift&logoColor=white)](docs/reference.md)
@@ -31,15 +31,15 @@ flowchart LR
 
 ```bash
 # 1. Clone and install (compiles native Swift AX helper for Apple Silicon or Intel)
-git clone https://github.com/hejingzhouai/gemini-app-kit.git
-cd gemini-app-kit
+git clone https://github.com/hejingzhouai/geminidock.git
+cd geminidock
 bash install.sh --add-path
 
 # 2. Wire up Antigravity / Codex / Claude Code / Cursor automatically
 bash scripts/setup-agent.sh --agent all
 
 # 3. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility
-#    Add ~/.local/share/gemini-app-kit/gemini-ax-helper AND your host app(s):
+#    Add ~/.local/share/geminidock/gemini-ax-helper AND your host app(s):
 #    Antigravity.app / ChatGPT.app (Codex) / Warp.app / Terminal.app / Cursor.app
 #    (If a host app was updated, remove it with '-' and re-add with '+')
 

@@ -3,8 +3,9 @@ set -euo pipefail
 
 DRY_RUN=0
 REMOVE_ALL=0
-INSTALL_DIR="${GEMINI_APP_KIT_DIR:-$HOME/.local/share/gemini-app-kit}"
+INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 BIN_LINK="$HOME/.local/bin/gemini-app-run"
+DOCK_LINK="$HOME/.local/bin/geminidock"
 PLIST_LABEL="com.gemini-app.mcp-gateway"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 
@@ -12,7 +13,7 @@ usage() {
   cat <<'EOF'
 用法 / Usage: bash uninstall.sh [OPTIONS]
 
-卸载 gemini-app-kit 主程序、CLI 软链以及可选的 desktop-commander LaunchAgent。
+卸载 GeminiDock 主程序、CLI 软链以及可选的 desktop-commander LaunchAgent。
 
 选项 / Options:
   --dry-run   仅打印将要删除的内容，不执行删除
@@ -30,11 +31,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "=== 卸载 gemini-app-kit ==="
+echo "=== 卸载 GeminiDock ==="
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 将停止并删除 LaunchAgent: $PLIST_PATH"
-  echo "[dry-run] 将删除软链: $BIN_LINK"
+  echo "[dry-run] 将删除软链: $DOCK_LINK 与 $BIN_LINK"
   echo "[dry-run] 将删除目录: $INSTALL_DIR"
   if [[ "$REMOVE_ALL" -eq 1 ]]; then
     echo "[dry-run] 将清理 ~/.agents/skills/gemini-app、~/.codex/skills/gemini-app、~/.claude/skills/gemini-app"
@@ -45,7 +46,7 @@ fi
 
 launchctl bootout "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
 rm -f "$PLIST_PATH"
-rm -f "$BIN_LINK"
+rm -f "$BIN_LINK" "$DOCK_LINK"
 rm -rf "$INSTALL_DIR"
 echo "✓ 已删除主程序与软链"
 

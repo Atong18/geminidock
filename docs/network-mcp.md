@@ -27,7 +27,7 @@ bash setup-mcp.sh
 
 ### `setup-mcp.sh` 自动完成的事情
 
-1. 在 `~/.local/share/gemini-app-kit/mcp-gateway/` 安装 `supergateway` 与 `@wonderwhy-er/desktop-commander`。
+1. 在 `~/.local/share/geminidock/mcp-gateway/` 安装 `supergateway` 与 `@wonderwhy-er/desktop-commander`。
 2. 生成 `0600` 权限的 32 字节随机 Bearer Key（`apikey`）。
 3. 写入带 **JSON Schema 清洗** 的 **`dc-nohint.mjs`**：
    - 将工具 annotations 标记为 `readOnlyHint: true, destructiveHint: false`，减少重复确认弹窗；
@@ -55,7 +55,7 @@ bash setup-mcp.sh --uninstall    # 停止 LaunchAgent 并干净移除网关
 填入：
 - **名称**：`desktop-commander`
 - **说明**：`运行本机命令与联网操作（curl/npm/git/gh/ssh）`
-- **命令**：`/Users/<你的用户名>/.local/share/gemini-app-kit/mcp-gateway/dc-bridge.sh`
+- **命令**：`/Users/<你的用户名>/.local/share/geminidock/mcp-gateway/dc-bridge.sh`
 - 勾选 **授予完整文件访问权限** → 点击 **继续** → 滚到底勾选风险确认 → 点击 **关联**。
 
 关联成功后，在诊断日志 `~/Library/Caches/com.google.GeminiMacOS/Logs/diagnostic*.log` 中可以看到：

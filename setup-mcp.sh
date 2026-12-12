@@ -4,7 +4,7 @@ set -euo pipefail
 DRY_RUN=0
 UNINSTALL=0
 PORT="${GEMINI_APP_DC_PORT:-18765}"
-MCP_DIR="${GEMINI_APP_MCP_DIR:-$HOME/.local/share/gemini-app-kit/mcp-gateway}"
+MCP_DIR="${GEMINI_APP_MCP_DIR:-$HOME/.local/share/geminidock/mcp-gateway}"
 PLIST_LABEL="com.gemini-app.mcp-gateway"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 MCP_CONFIG="$HOME/.gemini/config/mcp_config.json"
@@ -343,7 +343,7 @@ for _ in range(16):
     except Exception as e:
         last_err = e
         time.sleep(0.5)
-print(f"警告：网关进程已注册，但尚未在 8 秒内响应 HTTP 200（{last_err}），请查看日志：$HOME/.local/share/gemini-app-kit/mcp-gateway/gateway.log", file=sys.stderr)
+print(f"警告：网关进程已注册，但尚未在 8 秒内响应 HTTP 200（{last_err}），请查看日志：$MCP_DIR/gateway.log", file=sys.stderr)
 PY
 
 echo "✓ desktop-commander MCP 网关已启动并写入 $MCP_CONFIG"

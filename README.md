@@ -1,8 +1,8 @@
 **简体中文** | [English](README.en.md)
 
-# gemini-app-kit
+# GeminiDock
 
-[![macOS CI](https://github.com/hejingzhouai/gemini-app-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/gemini-app-kit/actions/workflows/ci.yml)
+[![macOS CI](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)
 [![Platform: macOS 13+](https://img.shields.io/badge/macOS-13%2B%20(Apple%20Silicon%20%26%20Intel)-000000?logo=apple&logoColor=white)](docs/setup.md)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(零第三方依赖)-3776AB?logo=python&logoColor=white)](docs/setup.md)
 [![Swift AX Helper](https://img.shields.io/badge/Swift-原生%20AX%20API-F05138?logo=swift&logoColor=white)](docs/reference.md)
@@ -62,13 +62,13 @@ flowchart LR
 ### 第 1 步：下载并安装核心程序
 
 ```bash
-git clone https://github.com/hejingzhouai/gemini-app-kit.git
-cd gemini-app-kit
+git clone https://github.com/hejingzhouai/geminidock.git
+cd geminidock
 bash install.sh --add-path
 ```
 
 > [!TIP]
-> `install.sh` 会把核心文件安装到 `~/.local/share/gemini-app-kit`，使用本机 `swiftc` 按你的 CPU 架构全新编译 `gemini-ax-helper`（天然无 `com.apple.quarantine` 隔离标记），并创建 `~/.local/bin/gemini-app-run` 软链。即使你是通过浏览器 / 飞书 / 微信下载的压缩包，只要本机有 `swiftc`，就不会遇到「Apple 无法验证恶意软件」的拦截弹窗。
+> `install.sh` 会把核心文件安装到 `~/.local/share/geminidock`，使用本机 `swiftc` 按你的 CPU 架构全新编译 `gemini-ax-helper`（天然无 `com.apple.quarantine` 隔离标记），并创建 `~/.local/bin/geminidock` 与 `~/.local/bin/gemini-app-run` 两条命令软链（完全等价）。即使你是通过浏览器 / 飞书 / 微信下载的压缩包，只要本机有 `swiftc`，就不会遇到「Apple 无法验证恶意软件」的拦截弹窗。
 
 ### 第 2 步：一键接入你的宿主 Agent
 
@@ -94,8 +94,8 @@ bash scripts/setup-agent.sh --agent cursor
 
 打开 **系统设置 → 隐私与安全性 → 辅助功能**（或在终端直接运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`），添加并开启以下开关：
 
-1. **`~/.local/share/gemini-app-kit/gemini-ax-helper`**
-   *快捷技巧*：终端运行 `open -R ~/.local/share/gemini-app-kit/gemini-ax-helper`，直接把 Finder 里选中的文件拖进「辅助功能」列表即可。
+1. **`~/.local/share/geminidock/gemini-ax-helper`**
+   *快捷技巧*：终端运行 `open -R ~/.local/share/geminidock/gemini-ax-helper`，直接把 Finder 里选中的文件拖进「辅助功能」列表即可。
 2. **实际发起调用的宿主应用**（用到哪个勾哪个）：
    - **Antigravity**：`/Applications/Antigravity.app`
    - **Codex（ChatGPT 桌面端）**：`/Applications/ChatGPT.app`

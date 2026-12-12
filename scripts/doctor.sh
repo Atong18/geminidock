@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INSTALL_DIR="${GEMINI_APP_KIT_DIR:-$HOME/.local/share/gemini-app-kit}"
+INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 PORT="${GEMINI_APP_DC_PORT:-18765}"
 PASS=0
 WARN=0
@@ -12,7 +12,7 @@ warn() { WARN=$((WARN+1)); printf "  [WARN] %s\n" "$1"; }
 fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %s\n" "$1"; }
 
 echo "================================================================"
-echo "  gemini-app-kit macOS 全链路体检 (doctor)"
+echo "  GeminiDock macOS 全链路体检 (doctor)"
 echo "================================================================"
 
 echo ""
@@ -47,10 +47,12 @@ else
   fail "未安装 $INSTALL_DIR/gemini-app-run（请先运行 bash install.sh）"
 fi
 
-if [[ -L "$HOME/.local/bin/gemini-app-run" ]]; then
+if [[ -L "$HOME/.local/bin/geminidock" && -L "$HOME/.local/bin/gemini-app-run" ]]; then
+  ok "CLI 软链就绪: geminidock & gemini-app-run (~/.local/bin)"
+elif [[ -L "$HOME/.local/bin/gemini-app-run" ]]; then
   ok "CLI 软链就绪: $HOME/.local/bin/gemini-app-run"
 else
-  warn "缺少软链 $HOME/.local/bin/gemini-app-run"
+  warn "缺少软链 $HOME/.local/bin/geminidock / gemini-app-run"
 fi
 
 if [[ ":$PATH:" == *":$HOME/.local/bin:"* ]]; then
@@ -144,7 +146,7 @@ fi
 
 if [[ -x "$INSTALL_DIR/gemini-app-run" ]]; then
   POOL_OUT="$("$INSTALL_DIR/gemini-app-run" pool-status 2>&1 || true)"
-  if echo "$POOL_OUT" | grep -q "状态=idle"; then
+  if [[ "$POOL_OUT" == *"状态=idle"* ]]; then
     IDLE_CNT="$(echo "$POOL_OUT" | grep -c "状态=idle" || true)"
     ok "会话复用池存在 ${IDLE_CNT} 个空闲槽位"
   else
@@ -203,7 +205,7 @@ fi
 
 echo ""
 echo "7. 可选联网网关 (desktop-commander)"
-if launchctl list 2>/dev/null | grep -q "com.gemini-app.mcp-gateway"; then
+if launchctl list "com.gemini-app.mcp-gateway" >/dev/null 2>&1; then
   ok "LaunchAgent com.gemini-app.mcp-gateway 运行中"
   KEY_FILE="$INSTALL_DIR/mcp-gateway/apikey"
   if [[ -f "$KEY_FILE" ]]; then

@@ -83,7 +83,7 @@ bash uninstall.sh [--dry-run] [--all]
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `GEMINI_APP_KIT_DIR` | `~/.local/share/gemini-app-kit` | 安装根目录 |
+| `GEMINIDOCK_DIR` | `~/.local/share/geminidock` | 安装根目录 |
 | `GEMINI_APP_RUN_BIN` | `<脚本目录>/gemini-app-run` | 覆盖 `mcp_server.py` 调用的 CLI 路径 |
 | `GEMINI_APP_RUN_STATE_DIR` | `/tmp/gemini-app-run-state` | 任务状态、派发公平锁（`dispatch.lock`）与槽位池（`conv_pool.json`）目录 |
 | `GEMINI_APP_RUN_HELPER_BIN` | `<脚本目录>/gemini-ax-helper` | 覆盖原生 Swift 助手路径（测试用） |
@@ -101,7 +101,7 @@ bash uninstall.sh [--dry-run] [--all]
 - 主窗口在后台时，`NSMenu.popUp` 会执行 `orderFront` 直接把 Gemini 窗口顶到屏幕最顶层盖住用户正在看的窗口；
 - 即使隐藏（`⌘H`）或最小化，菜单浮层（`layer=101`）仍会短暂弹出，内嵌搜索框会抢走键盘焦点。
 
-### `gemini-app-kit` 如何实现 0 浮窗、0 升层、0 抢焦点？
+### `GeminiDock` 如何实现 0 浮窗、0 升层、0 抢焦点？
 
 - **零弹窗会话复用池（`conv_pool.json`）**：默认派发全程仅做侧边栏 `AXPress` 切换 → `AXValue` 写入提示词 → `AXPress(send_button)`，代码中彻底移除 `AXRaise` / `activate` / `unhide` 与不带 `-g` 的 `open`。
 - **四重防串话护栏**：

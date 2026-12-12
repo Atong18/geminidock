@@ -4,13 +4,13 @@ set -euo pipefail
 AGENT=""
 DRY_RUN=0
 NO_AGENTS_MD=0
-INSTALL_DIR="${GEMINI_APP_KIT_DIR:-$HOME/.local/share/gemini-app-kit}"
+INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
   cat <<'EOF'
 用法 / Usage: bash scripts/setup-agent.sh --agent <target> [OPTIONS]
 
-一键把 gemini-app-kit 的 MCP 服务、Skill 与规则片段幂等接入宿主 AI Agent（修改前自动备份 .bak）。
+一键把 GeminiDock 的 MCP 服务、Skill 与规则片段幂等接入宿主 AI Agent（修改前自动备份 .bak）。
 
 目标 / Targets (--agent):
   antigravity   接入 Antigravity（~/.gemini/config/mcp_config.json + ~/.agents/skills/gemini-app）
@@ -22,7 +22,7 @@ usage() {
 选项 / Options:
   --dry-run        仅打印将要修改的文件与内容，不写入磁盘
   --no-agents-md   配置 codex 时不向 ~/.codex/AGENTS.md 追加规则片段
-  --prefix <dir>   指定 gemini-app-kit 安装目录（默认 ~/.local/share/gemini-app-kit）
+  --prefix <dir>   指定 GeminiDock 安装目录（默认 ~/.local/share/geminidock）
   -h, --help       显示帮助
 EOF
 }
@@ -76,7 +76,7 @@ resolve_python3() {
 PYTHON_BIN="$(resolve_python3)"
 MCP_PATH_ENV="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-echo "=== gemini-app-kit 宿主 Agent 接入 ==="
+echo "=== GeminiDock 宿主 Agent 接入 ==="
 echo "Python: $PYTHON_BIN"
 echo "MCP Server: $MCP_SERVER_PATH"
 

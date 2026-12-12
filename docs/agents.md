@@ -44,7 +44,7 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
   > **切勿把 `gemini-app` Skill 放到 `~/.gemini/config/skills/`！**
   > Antigravity 与 Gemini App 共用 `~/.gemini/config/skills/`。把 `gemini-app` 放在 `~/.agents/skills/gemini-app/` 可以让 Antigravity（和 Codex）自动发现，同时避免 Gemini App 自己读到“把任务派给 Gemini App”的 Skill 导致套娃。
 - **生效方式**：按 `⌘Q` 完全退出并重开 Antigravity。
-- **辅助功能**：在系统设置里勾选 `/Applications/Antigravity.app` 与 `~/.local/share/gemini-app-kit/gemini-ax-helper`。
+- **辅助功能**：在系统设置里勾选 `/Applications/Antigravity.app` 与 `~/.local/share/geminidock/gemini-ax-helper`。
 
 ### 2. Codex（CLI 与 ChatGPT 桌面端）
 
@@ -66,7 +66,7 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
 - **Skill 目录**：`~/.claude/skills/gemini-app/SKILL.md`
 - **MCP 注册**：
   ```bash
-  claude mcp add -s user gemini-app -- /opt/homebrew/bin/python3 ~/.local/share/gemini-app-kit/mcp_server.py
+  claude mcp add -s user gemini-app -- /opt/homebrew/bin/python3 ~/.local/share/geminidock/mcp_server.py
   ```
 - **辅助功能**：勾选运行 Claude Code 所在的终端或 IDE。
 

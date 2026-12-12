@@ -3,7 +3,7 @@
     "gemini-app": {
       "command": "/opt/homebrew/bin/python3",
       "args": [
-        "/Users/<YOUR_USERNAME>/.local/share/gemini-app-kit/mcp_server.py"
+        "/Users/<YOUR_USERNAME>/.local/share/geminidock/mcp_server.py"
       ],
       "env": {
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/Users/<YOUR_USERNAME>/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
