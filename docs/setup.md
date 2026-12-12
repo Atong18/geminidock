@@ -2,7 +2,7 @@
 
 [← 返回中文 README](../README.md) | [English README](../README.en.md)
 
-本文覆盖 macOS 上的所有常见环境差异与排坑点：Apple Silicon（`arm64`）与 Intel（`x86_64`）、macOS 13–27、系统自带 Python 3.9 与 Homebrew Python、Gatekeeper 下载隔离、各宿主应用的辅助功能（TCC）授权、已连接文件夹与干净卸载。
+本文覆盖 macOS 上的常见环境差异与排坑点：Apple Silicon（`arm64`）与 macOS 15+ 系统要求、系统自带 Python 3.9 与 Homebrew Python、Gatekeeper 下载隔离、各宿主应用的辅助功能（TCC）授权、已连接文件夹、防休眠与干净卸载。
 
 ---
 
@@ -10,11 +10,12 @@
 
 | 维度 | 支持范围 | 说明 |
 | :--- | :--- | :--- |
-| **macOS 版本** | macOS 13 (Ventura)、14 (Sonoma)、15 (Sequoia)、26 / 27+ | 使用标准 `ApplicationServices` AX API，兼容 macOS 14+ 零编译警告 |
-| **CPU 架构** | Apple Silicon (`arm64`) 与 Intel (`x86_64`) | `install.sh` 使用本机 `swiftc` 按当前架构干净编译；Intel Mac 必装 Xcode CLI Tools（`xcode-select --install`） |
+| **硬件架构** | **仅 Apple Silicon（M1–M4+ `arm64`）** | 官方 `/Applications/Gemini.app` 仅为 `arm64` 原生应用，不支持 Intel x86 Mac |
+| **macOS 版本** | **macOS 15 (Sequoia) 及以上** | 对齐官方 `Gemini.app` 的 `LSMinimumSystemVersion = 15.0` |
 | **Python 运行时** | 系统自带 `/usr/bin/python3`（3.9.6+）与 Homebrew Python 3.10–3.15 | 零第三方依赖，无需 `pip install` |
 | **Shell** | `zsh`（默认）、`bash`（含 macOS Bash 3.2）、`fish` | `install.sh --add-path` 自动识别 `$SHELL` 写入对应配置文件 |
 | **Gemini.app 界面语言** | 简体中文与英文 | `ax_helper.swift` 同时匹配中英文 AX 标签与标识符 |
+| **多账号登录** | 支持 | 自动解析 `account_config` 当前激活账号并严格隔离目录；可用 `GEMINI_APP_RUN_USER_ALIAS` 覆盖 |
 
 ---
 
@@ -33,7 +34,7 @@ bash install.sh --add-path
 | `--dry-run` | 仅演练并打印将执行的操作，不写文件、不触碰 Gemini.app |
 | `--add-path` | 自动将 `~/.local/bin` 写入 `~/.zshrc` / `~/.bash_profile` / `~/.config/fish/config.fish` |
 | `--skip-check` | 安装结束后跳过 `gemini-app-run check` |
-| `--no-compile` | 在 `arm64` 下跳过重编直接复用预编译副本（Intel `x86_64` 下自动忽略） |
+| `--no-compile` | 跳过 `swiftc` 重编直接复用预编译副本（若包内带隔离属性不建议跳过） |
 | `--prefix <dir>` | 自定义安装目录（默认 `~/.local/share/geminidock`） |
 
 ### 彻底规避 Gatekeeper 拦截（「Apple 无法验证 gemini-ax-helper」）

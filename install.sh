@@ -11,8 +11,8 @@ usage() {
   cat <<'EOF'
 用法 / Usage: bash install.sh [OPTIONS]
 
-将 GeminiDock 安装到 ~/.local/share/geminidock，并创建 ~/.local/bin/gemini-app-run 软链。
-支持 Apple Silicon (arm64) 与 Intel (x86_64) Mac，兼容 macOS 13+ 与系统自带 Python 3.9+。
+将 GeminiDock 安装到 ~/.local/share/geminidock，并创建 ~/.local/bin/geminidock 与 ~/.local/bin/gemini-app-run 软链。
+运行前提：Apple Silicon Mac (arm64) + macOS 15 (Sequoia)+ + /Applications/Gemini.app，兼容系统自带 Python 3.9+。
 
 选项 / Options:
   --dry-run        仅演练并打印将执行的操作，不写入磁盘、不触碰 Gemini.app
@@ -53,14 +53,32 @@ DOCK_LINK="$BIN_DIR/geminidock"
 
 echo "=== GeminiDock 安装 ==="
 
-# 1. 系统与架构检查（macOS + Apple Silicon / Intel）
+# 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'unknown')"
+MACOS_MAJOR="${MACOS_VER%%.*}"
 
 if [[ "$OS_NAME" != "Darwin" ]]; then
   echo "错误：本工具仅支持 macOS（当前: ${OS_NAME}）" >&2
   exit 1
+fi
+if [[ "$ARCH_NAME" != "arm64" ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 警告：检测到非 Apple Silicon 架构 (${ARCH_NAME})。官方 /Applications/Gemini.app 仅支持 Apple Silicon (M 系列芯片)，不支持 Intel Mac。"
+  else
+    echo "错误：检测到非 Apple Silicon 架构 (${ARCH_NAME})。" >&2
+    echo "官方 /Applications/Gemini.app 仅支持 Apple Silicon (M1/M2/M3/M4+)，不支持 Intel x86 Mac。" >&2
+    exit 1
+  fi
+fi
+if [[ "$MACOS_MAJOR" =~ ^[0-9]+$ && "$MACOS_MAJOR" -lt 15 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 警告：当前 macOS ${MACOS_VER} 低于 15.0，官方 /Applications/Gemini.app 最低要求 macOS 15 (Sequoia)。"
+  else
+    echo "错误：当前 macOS 版本为 ${MACOS_VER}，官方 /Applications/Gemini.app 最低要求 macOS 15 (Sequoia) 及以上。" >&2
+    exit 1
+  fi
 fi
 echo "✓ 检测到 macOS ${MACOS_VER} (${ARCH_NAME})"
 

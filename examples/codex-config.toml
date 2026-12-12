@@ -1,4 +1,4 @@
-# Append to ~/.codex/config.toml (replace <YOUR_USERNAME>; Intel Macs using Homebrew use /usr/local/bin/python3 or /usr/bin/python3)
+# Append to ~/.codex/config.toml (replace <YOUR_USERNAME>; or use /usr/bin/python3 if Homebrew Python is not installed)
 [mcp_servers.gemini-app]
 command = "/opt/homebrew/bin/python3"
 args = ["/Users/<YOUR_USERNAME>/.local/share/geminidock/mcp_server.py"]

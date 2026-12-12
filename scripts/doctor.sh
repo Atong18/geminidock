@@ -20,7 +20,15 @@ echo "1. 系统与运行环境"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 if [[ "$OS_NAME" == "Darwin" ]]; then
-  ok "macOS $(sw_vers -productVersion 2>/dev/null || echo 'unknown') (${ARCH_NAME})"
+  MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'unknown')"
+  MACOS_MAJOR="${MACOS_VER%%.*}"
+  if [[ "$ARCH_NAME" != "arm64" ]]; then
+    fail "检测到 Intel (${ARCH_NAME}) Mac：官方 /Applications/Gemini.app 仅支持 Apple Silicon (arm64)"
+  elif [[ "$MACOS_MAJOR" =~ ^[0-9]+$ && "$MACOS_MAJOR" -lt 15 ]]; then
+    fail "当前 macOS ${MACOS_VER} 低于 15.0：官方 /Applications/Gemini.app 最低要求 macOS 15 (Sequoia)"
+  else
+    ok "macOS ${MACOS_VER} (${ARCH_NAME})"
+  fi
 else
   fail "非 macOS 系统 (${OS_NAME})"
 fi
@@ -36,7 +44,7 @@ fi
 if command -v swiftc >/dev/null 2>&1; then
   ok "swiftc 可用 ($(swiftc --version 2>&1 | head -n 1))"
 else
-  warn "未检测到 swiftc（Intel Mac 必装；arm64 建议 xcode-select --install 以便本机编译避开 Gatekeeper）"
+  warn "未检测到 swiftc（建议运行 xcode-select --install 以便本机编译避开 Gatekeeper 拦截）"
 fi
 
 echo ""
