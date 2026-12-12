@@ -13,20 +13,6 @@ Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-pop
 
 ---
 
-## Architecture
-
-```mermaid
-flowchart LR
-    A["Host Agent<br/>(Antigravity / Codex / Claude Code / Cursor)"] -->|"MCP stdio (dispatch / followup / status)<br/>or CLI (gemini-app-run)"| B["gemini-app-run<br/>(Python 3.9+, zero deps,<br/>fcntl fair lock + pool lease)"]
-    B -->|"JSON IPC"| C["gemini-ax-helper<br/>(Native Swift AX API,<br/>0 focus steal / 0 popups)"]
-    C -->|"Sidebar AXPress + AXValue"| D["/Applications/Gemini.app<br/>(Task Mode, mounted parent folder)"]
-    D -->|"Reads brief.md,<br/>writes result.md + DONE"| E["<project>/.gemini-task/<id>/<br/>brief.md & result.md"]
-    E -->|"Polled completion"| B
-    B -->|"Returns result.md & conv_id"| A
-```
-
----
-
 ## Quick Start (4 Steps)
 
 ```bash

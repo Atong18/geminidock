@@ -13,20 +13,6 @@
 
 ---
 
-## 工作原理
-
-```mermaid
-flowchart LR
-    A["宿主主 Agent<br/>(Antigravity / Codex / Claude Code / Cursor)"] -->|"MCP stdio (dispatch / followup / status)<br/>或 CLI (gemini-app-run)"| B["gemini-app-run<br/>(Python 3.9+, 零依赖,<br/>fcntl 公平锁 + 会话槽位租约)"]
-    B -->|"JSON IPC"| C["gemini-ax-helper<br/>(原生 Swift AX API,<br/>0 抢焦点 / 0 弹窗)"]
-    C -->|"侧边栏 AXPress + AXValue"| D["/Applications/Gemini.app<br/>(任务模式, 已连项目父目录)"]
-    D -->|"读 brief.md,<br/>写 result.md + DONE"| E["<项目目录>/.gemini-task/<id>/<br/>brief.md & result.md"]
-    E -->|"本机轮询验收"| B
-    B -->|"返回 result.md 与 conv_id"| A
-```
-
----
-
 ## 核心特性
 
 - **真后台、零弹窗、零打断**：通过原生 Swift 辅助功能助手（`AXUIElement`）配合预建的 **复用会话池（`conv_pool.json`）** 驱动 Gemini App——绝不抬升窗口（无 `AXRaise` / `activate`）、不弹 `ConnectedFolderNSMenu`、不动鼠标键盘、不改系统剪贴板。
