@@ -5,8 +5,8 @@
 ## [1.1.0] - 2026-12-12
 
 ### 新增
-- **一键多宿主接入脚本**（`scripts/setup-agent.sh`）：幂等接入 Antigravity、Codex（CLI & ChatGPT 桌面端）、Claude Code 与 Cursor，自动备份 `.bak` 并锁定绝对路径 `python3` 与完整 `PATH`。
-- **20 项全链路体检工具**（`scripts/doctor.sh`）：自动检测 macOS 版本、CPU 架构、Python/`swiftc`、Gatekeeper 隔离属性、Gemini.app 状态、当前宿主应用 TCC 权限、已连目录、会话复用池、各宿主 MCP 实时握手以及可选 `desktop-commander` 网关。
+- **Agent 配置脚本**（`scripts/setup-agent.sh`）：自动配置 Antigravity、Codex（CLI & ChatGPT 桌面端）、Claude Code 与 Cursor，修改前自动备份 `.bak` 并锁定绝对路径 `python3` 与完整 `PATH`。
+- **环境检查脚本**（`scripts/doctor.sh`）：检查 macOS 版本、CPU 架构、Python/`swiftc`、Gatekeeper 隔离属性、Gemini.app 状态、当前宿主应用 TCC 权限、已连目录、会话复用池、各宿主 MCP 实时握手以及可选 `desktop-commander` 网关。
 - **一键干净卸载脚本**（`uninstall.sh`）：支持 `--dry-run` 与 `--all`。
 - **GitHub Actions macOS CI**（`.github/workflows/ci.yml`）：自动校验 Swift 编译、Shell 语法与 Bash 3.2 UTF-8 安全、系统 Python 3.9 MCP 握手与全量单元测试。
 - **完整中文优先文档体系**：默认中文 `README.md`、英文 `README.en.md`、四篇专题手册（`docs/setup.md`、`docs/agents.md`、`docs/network-mcp.md`、`docs/reference.md`）及 `examples/`。

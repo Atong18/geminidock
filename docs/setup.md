@@ -1,4 +1,4 @@
-# macOS 安装与全形态兼容性指南
+# macOS 安装与兼容性说明
 
 [← 返回中文 README](../README.md) | [English README](../README.en.md)
 

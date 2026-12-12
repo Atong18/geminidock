@@ -23,11 +23,11 @@
   4. 独立 `.gemini-task/<task_id>/` 交接目录 + 强制新任务隔离声明。
 - **多件并发**：仅 UI 投递瞬间串行持锁，发完即刻释放并各自轮询 `result.md`，多件任务在 Gemini 服务端并发运行。
 - **长任务自愈**：自动点击标准工具运行确认卡（`要运行吗` / `Do you want to run`）；检测到提前停顿且末行无 `DONE` 时自动续跑；检测到响应明显变慢时自动重启恢复。
-- **全形态 Mac 深度兼容**：
+- **开箱即用的 macOS 兼容**：
   - 同时支持 **Apple Silicon（M1–M4+ `arm64`）** 与 **Intel（`x86_64`）** Mac，本机 `swiftc` 原子编译，彻底规避下载包 Gatekeeper 拦截。
   - 原生兼容 **macOS 系统自带 `/usr/bin/python3`（3.9+）** 与 Homebrew Python 3.10–3.15，**零第三方 Python 依赖**。
   - 同时兼容 **简体中文** 与 **英文** 界面语言的 Gemini App。
-  - 内置一键接入脚本（`scripts/setup-agent.sh`）与 20 项全链路体检工具（`scripts/doctor.sh`）。
+  - 内置配置脚本（`scripts/setup-agent.sh`）与环境自检脚本（`scripts/doctor.sh`）。
 
 ---
 
@@ -94,7 +94,7 @@ bash scripts/setup-agent.sh --agent cursor
 ### 第 4 步：连接项目父目录、预建槽位并一键体检
 
 1. 打开 `/Applications/Gemini.app` → **设置 → 任务 → 关联的文件夹**，添加你的顶层项目父目录（例如 `~/projects` 或 `~/work`）。连一次父目录后，下面所有子仓库都会自动命中，无需逐个连接。
-2. 预建 2 个后台复用会话槽位，并运行 20 项全链路体检：
+2. 预建 2 个后台复用会话槽位，并运行环境自检：
 
 ```bash
 gemini-app-run prepare-pool --dir ~/projects --count 2

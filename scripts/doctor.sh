@@ -12,7 +12,7 @@ warn() { WARN=$((WARN+1)); printf "  [WARN] %s\n" "$1"; }
 fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %s\n" "$1"; }
 
 echo "================================================================"
-echo "  GeminiDock macOS 全链路体检 (doctor)"
+echo "  GeminiDock 环境检查 (doctor)"
 echo "================================================================"
 
 echo ""
