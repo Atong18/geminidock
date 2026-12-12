@@ -1,0 +1,21 @@
+# macOS & Editor noise
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime / Handoff artifacts
+.gemini-task/
+*.bak
+*.log
+
+# Compiled native binaries & release archives (rebuilt locally via swiftc)
+gemini-ax-helper
+.gemini-ax-helper.tmp.*
+*.zip

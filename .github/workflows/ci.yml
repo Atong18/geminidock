@@ -1,0 +1,67 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax and Bash 3.2 UTF-8 safety
+        run: |
+          for s in install.sh setup-mcp.sh uninstall.sh scripts/setup-agent.sh scripts/doctor.sh; do
+            bash -n "$s"
+          done
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          hits = []
+          for p in sorted(list(Path(".").glob("*.sh")) + list(Path("scripts").glob("*.sh"))):
+              for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  for m in re.finditer(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]", line):
+                      hits.append(f"{p}:{i}: {m.group(0)}")
+          assert not hits, f"Unbraced variable before non-ASCII char: {hits}"
+          print("Shell UTF-8 safety OK")
+          PY
+
+      - name: Compile native Swift AX helper
+        run: |
+          swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
+          chmod +x gemini-ax-helper
+          lipo -archs gemini-ax-helper
+
+      - name: Test stock macOS /usr/bin/python3 (3.9+) import and CLI help
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 gemini-app-run --help >/dev/null
+          /usr/bin/python3 - <<'PY'
+          import json, subprocess, sys
+          reqs = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1.0"}}},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+          ]
+          p = subprocess.run([sys.executable, "mcp_server.py"], input="\n".join(json.dumps(r) for r in reqs) + "\n", text=True, capture_output=True, timeout=15)
+          assert p.returncode == 0, p.stderr
+          resps = [json.loads(l) for l in p.stdout.strip().splitlines()]
+          assert [t["name"] for t in resps[1]["result"]["tools"]] == ["dispatch", "followup", "status"]
+          print("MCP stdio handshake on stock Python OK")
+          PY
+
+      - name: Dry-run installer and helper scripts
+        run: |
+          bash install.sh --dry-run
+          bash setup-mcp.sh --dry-run
+          bash scripts/setup-agent.sh --agent antigravity --dry-run
+          bash scripts/setup-agent.sh --agent codex --dry-run
+          bash scripts/setup-agent.sh --agent claude --dry-run
+          bash scripts/setup-agent.sh --agent cursor --dry-run
+          bash uninstall.sh --dry-run --all
+
+      - name: Run unit test suite
+        run: |
+          python3 -m unittest test_gemini_app_run.py
