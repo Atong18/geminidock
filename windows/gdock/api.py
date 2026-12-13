@@ -1,0 +1,246 @@
+"""What callers can do. The CLI and the MCP server are thin wrappers around these functions."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import engine, gemini
+from .bridge import BRIDGE_EXE, Bridge
+from .errors import BadRequest, GdockError
+from .protocol import check_brief, first_message, next_message, render_brief
+from .store import ACTIVE, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
+from .workspace import TASK_ROOT, Workspace
+
+LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
+PROMPT_BUDGET = int(os.environ.get("GEMINIDOCK_PROMPT_CHARS", "100000"))
+
+
+def start_worker(task: dict) -> None:
+    gemini.spawn_detached([sys.executable, "-X", "utf8", str(LAUNCHER), "worker", task["task_id"]], cwd=str(STATE_DIR),
+                          env={**os.environ, "GEMINIDOCK_STATE_DIR": str(STATE_DIR)})
+
+
+def _clean(values) -> list[str]:
+    if isinstance(values, str):
+        values = [values]
+    return [str(v).strip() for v in values or [] if str(v).strip()]
+
+
+def _same(root: Path, paths: list[str]) -> list[str]:
+    """One spelling for paths that mean the same file, so a repeated brief is recognised."""
+    return sorted({os.path.normcase(os.path.realpath(root / p)) for p in paths})
+
+
+def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow=None, checks=None, surface: str = "auto", mode: str = "task",
+             timeout_min: float = 40, apply: bool = True, worker=start_worker) -> dict:
+    root = Path(dir.strip()).expanduser()
+    if not root.is_absolute():  # a missing folder would otherwise mean wherever this server was started
+        raise BadRequest(f"dir 要写项目目录的绝对路径，收到 {dir!r}")
+    if not root.is_dir():
+        raise BadRequest(f"项目目录不存在：{dir}")
+    root = Path(os.path.realpath(root))
+    if len(root.parts) < 2:
+        raise BadRequest("不能把整个磁盘当作项目目录")
+    if mode not in ("task", "chat"):
+        raise BadRequest("mode 只能是 task 或 chat")
+    if not timeout_min > 0:
+        raise BadRequest("timeout_min 要大于 0")
+    warnings = check_brief(brief)
+    surface = gemini.check_surface(surface)
+    files, allow, checks = _clean(files), _clean(allow), _clean(checks)
+    text = render_brief(brief)
+    if allow:
+        text += "\n\n## 允许修改的路径\n" + "\n".join(f"- {a}" for a in allow)
+    if checks:
+        text += "\n\n## 本地会运行的验收命令\n" + "\n".join(f"- {c}" for c in checks)
+    if not apply:
+        text += "\n\n（本次改动只作为提案保存，不会写入项目。）"
+
+    same = [os.path.normcase(str(root)), render_brief(brief), mode, apply, _same(root, files), _same(root, allow), checks]
+    key = hashlib.sha256(repr(same).encode()).hexdigest()
+    task_id = time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    task_dir = root / TASK_ROOT / task_id
+    duplicate = next((t for t in store.recent(200, active_only=True) if t["key"] == key), None)
+    created = False
+    if duplicate is None:
+        ws = Workspace(root, task_dir, allow)
+        packed, included, notes = ws.pack(files, PROMPT_BUDGET - len(text) - 12_000)
+        if notes:
+            packed += "\n\nNot included:\n- " + "\n- ".join(notes)
+        message = first_message(task_id, text, ws.describe(), packed)
+        task_dir.mkdir(parents=True)
+        with contextlib.suppress(FileExistsError), open(task_dir.parent / ".gitignore", "x") as fh:
+            fh.write("*\n")  # keeps the task folder out of `git status` without touching the repository's own settings
+        (task_dir / "brief.md").write_text(text + "\n", "utf-8")
+        (task_dir / "round-1.prompt.md").write_text(message, "utf-8")
+        now = time.time()
+        task, created = store.add(dict(task_id=task_id, key=key, dir=str(root), task_dir=str(task_dir), surface=surface, mode=mode, state="queued",
+                                       created=now, heartbeat=now, options={"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min}))
+        duplicate = None if created else task
+        if not created:  # another caller dispatched the same brief in this very moment
+            shutil.rmtree(task_dir, ignore_errors=True)
+        warnings += [f"没有附上 {n}" for n in notes]
+    if not created:
+        out = ensure_worker(store, duplicate, worker)
+        return {**summary(store, out), "duplicate": True, "note": "同样的任务正在进行，没有重复派发。"}
+    store.log(task_id, f"已创建，目标 {surface}")
+    worker(task)
+    out = summary(store, store.get(task_id))
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, timeout_min: float | None = None, worker=start_worker) -> dict:
+    task = _need(store, task_id)
+    if not text.strip():
+        raise BadRequest("追问内容是空的")
+    fingerprint = hashlib.sha256((text + "\0".join(_clean(files))).encode()).hexdigest()
+    if task["state"] in ACTIVE:
+        if task["options"].get("followup") == fingerprint:
+            return {**summary(store, ensure_worker(store, task, worker)), "duplicate": True, "note": "这条追问已经在处理，没有重复发送。"}
+        raise GdockError(f"任务 {task_id} 还在进行，等它结束后再追问，或先取消")
+    if not task["conv_id"]:
+        raise GdockError(f"任务 {task_id} 还没有建立过 Gemini 对话，请重新派发")
+    opts = {**task["options"], "followup": fingerprint}
+    if checks is not None:
+        opts["checks"] = _clean(checks)
+    if timeout_min:
+        opts["timeout_min"] = timeout_min
+    ws = Workspace(Path(task["dir"]), Path(task["task_dir"]), opts.get("allow"))
+    body = "Follow-up on the same task. Everything from earlier in this conversation still applies.\n\n# Request\n" + text.strip()
+    touched = sorted(ws.touched())
+    if touched:
+        body += "\n\nFiles you changed so far (ask with @@need if you need their current content): " + ", ".join(touched)
+    packed, _, notes = ws.pack(_clean(files), PROMPT_BUDGET - len(body) - 5000)
+    if packed:
+        body += "\n\n# Current file contents\n" + packed
+    if notes:
+        body += "\n\nNot included:\n- " + "\n- ".join(notes)
+    n = task["round"] + 1
+    # The task row names the file to send, so of two follow-ups at once exactly one counts.
+    prompt = Path(task["task_dir"]) / f"round-{n}.prompt.{uuid.uuid4().hex[:6]}.md"
+    prompt.write_text(next_message(task_id, n, body), "utf-8")
+    opts["prompts"] = {**opts.get("prompts", {}), str(n): prompt.name}
+    if not store.reopen(task_id, n - 1, round=n, phase="send", sending=0, deadline=0, options=opts, counters={"span": n}, message="排队中"):
+        prompt.unlink(missing_ok=True)
+        raise GdockError(f"任务 {task_id} 刚刚被别的调用方重新打开，这条追问没有发送")
+    store.log(task_id, f"追问，第 {n} 轮")
+    task = store.get(task_id)
+    worker(task)
+    return summary(store, task)
+
+
+def ensure_worker(store: Store, task: dict, worker=start_worker) -> dict:
+    """Restart supervision if the worker of an active task has died."""
+    if task["state"] not in ACTIVE or time.time() - task["heartbeat"] < LEASE_SECONDS:
+        return task
+    if store.revive(task["task_id"], engine.MAX_RESPAWNS) == "start":
+        store.log(task["task_id"], "监督进程中断，已自动接续")
+        worker(task)
+    return store.get(task["task_id"])
+
+
+def sweep(store: Store, worker=start_worker) -> None:
+    """Every caller and every worker looks after all active tasks, not only its own."""
+    for task in store.stale():
+        ensure_worker(store, task, worker)
+
+
+def _need(store: Store, task_id: str) -> dict:
+    task = store.get(task_id)
+    if task is None:
+        raise BadRequest(f"没有这个任务：{task_id}")
+    return task
+
+
+def summary(store: Store, task: dict, full: bool = False) -> dict:
+    ended = task["finished"] or time.time()
+    out = {"task_id": task["task_id"], "state": task["state"], "message": task["message"], "dir": task["dir"], "surface": task["surface"],
+           "round": task["round"], "elapsed_sec": round(ended - (task["started"] or task["created"]))}
+    if task["error"]:
+        out["error"] = task["error"]
+    if task["conv_id"]:
+        out["conversation"] = f"https://gemini.google.com/app/{task['conv_id']}"
+    if task["state"] not in ACTIVE:
+        result = Path(task["task_dir"]) / "result.md"
+        out["result_path"] = str(result)
+        if full and result.exists():
+            out["result"] = result.read_text("utf-8")[:20_000]
+    elif full:
+        out["recent_events"] = [f"{time.strftime('%H:%M:%S', time.localtime(ts))} {text}" for ts, text in store.events(task["task_id"], 6)]
+    if task["state"] == NEEDS_HUMAN:
+        out["action_required"] = task["message"]
+    return out
+
+
+def status(store: Store, task_id: str | None = None, worker=start_worker) -> dict:
+    sweep(store, worker)
+    if task_id:
+        return summary(store, _need(store, task_id), full=True)
+    return {"tasks": [summary(store, t) for t in store.recent(10)]}
+
+
+def wait(store: Store, task_id: str, timeout_sec: float = 45, worker=start_worker) -> dict:
+    """Block until the task ends, needs the person, or the time is up."""
+    end = time.monotonic() + max(0.0, timeout_sec)
+    swept = 0.0
+    while True:
+        if time.monotonic() - swept > 10:
+            swept = time.monotonic()
+            sweep(store, worker)
+        task = ensure_worker(store, _need(store, task_id), worker)
+        if task["state"] not in ACTIVE or task["state"] == NEEDS_HUMAN or time.monotonic() >= end:
+            return summary(store, task, full=True)
+        time.sleep(0.5)
+
+
+def cancel(store: Store, task_id: str) -> dict:
+    task = _need(store, task_id)
+    if task["state"] not in ACTIVE:
+        return summary(store, task)
+    store.update(task_id, cancel=1)  # whoever runs this task next, also after a crash here, ends it
+    me = uuid.uuid4().hex
+    if store.take_lease(task_id, me):  # it has no living worker, which may have died while writing files
+        left = Workspace(Path(task["dir"]), Path(task["task_dir"])).abandon()
+        store.update(task_id, me, state="cancelled", owner="", finished=time.time(), message="已取消" + (f"，这些文件没能恢复，请检查：{'、'.join(left)}" if left else ""))
+    else:
+        end = time.monotonic() + 20
+        while time.monotonic() < end and store.get(task_id)["state"] in ACTIVE:
+            time.sleep(0.3)
+    return summary(store, store.get(task_id))
+
+
+def revert(store: Store, task_id: str) -> dict:
+    task = _need(store, task_id)
+    if task["state"] in ACTIVE:
+        raise GdockError("任务还在进行，先取消再撤销")
+    restored = Workspace(Path(task["dir"]), Path(task["task_dir"])).revert()
+    store.log(task_id, f"撤销了 {len(restored)} 个文件")
+    return {"task_id": task_id, "restored": restored}
+
+
+def check(store: Store, surface: str = "auto") -> dict:
+    """Look at the environment without sending anything."""
+    surface = gemini.check_surface(surface)
+    out = {"surface": surface, "bridge": BRIDGE_EXE.exists(), "app": str(gemini.app_path() or ""), "browser": str(gemini.browser_path() or ""), "state_dir": str(STATE_DIR)}
+    if not out["bridge"]:
+        return {**out, "ready": False, "problem": "缺少 uia-bridge.exe，先运行 windows\\build.ps1"}
+    driver = gemini.Driver(surface, store, Bridge)
+    try:
+        with driver.session(lock_timeout=30) as ui:
+            page = ui.ready()
+            page = ui.until(lambda p: p.task_button is not None or p.conv_id, 6) or page
+            out.update(ready=True, account=page.account_label or "（页面未显示）", task_mode=page.task_button is not None or bool(page.conv_id), conversation=page.conv_id)
+    except GdockError as exc:
+        out.update(ready=False, problem=str(exc))
+    finally:
+        driver.close()
+    return out

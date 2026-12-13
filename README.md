@@ -12,7 +12,7 @@
 把 macOS 本机原生 **`/Applications/Gemini.app`（任务 / Task 模式）** 封装成纯后台、零弹窗的命令行工具与标准 MCP 子代理服务——让你的 **Antigravity**、**Codex（CLI 与 ChatGPT 桌面端）**、**Claude Code**、**Cursor** 或 **OpenClaw** 可以直接在后台把编码、写测试、文档与仓内调研等独立任务派给 Gemini App 执行，自动回收 `result.md` 并在同一对话内追问，全程不抢前台、不盖窗口、不动鼠标键盘。
 
 > [!IMPORTANT]
-> **平台限制**：本项目强依赖 Google 官方 macOS 原生客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可考虑基于 Gemini 网页端的同类方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。
+> **平台限制**：本项目强依赖 Google 官方 macOS 原生客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac。**Windows 用户请看 [windows/](windows/README.md)**：支持 Gemini 桌面端和网页端。
 
 ---
 

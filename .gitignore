@@ -17,6 +17,9 @@ Input/
 *.bak
 *.log
 
+# Windows UI Automation bridge (built by windows/build.ps1)
+windows/bin/
+
 # Compiled native binaries & release archives (rebuilt locally via swiftc)
 gemini-ax-helper
 .gemini-ax-helper.tmp.*

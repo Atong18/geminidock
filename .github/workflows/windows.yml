@@ -1,0 +1,27 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main, master, windows]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build the UI Automation bridge
+        run: ./build.ps1
+      - name: Run unit tests
+        run: python -X utf8 -m unittest discover -s tests

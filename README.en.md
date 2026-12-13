@@ -12,7 +12,7 @@
 Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-popup background CLI and MCP subagent — so **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, or **OpenClaw** can delegate coding, testing, docs, and repo research to Gemini App in the background, collect `result.md`, and follow up inside the same conversation without stealing focus or interrupting your desktop.
 
 > [!IMPORTANT]
-> **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is an `arm64`-only macOS 15+ app, GeminiDock **only supports Apple Silicon Macs (M1–M4+) running macOS 15 (Sequoia)+**. Intel Macs and Windows are not supported (Windows users can look at Gemini Web-based workflows such as [GemLatch](https://github.com/DicSeek/gemlatch)).
+> **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is an `arm64`-only macOS 15+ app, GeminiDock **only supports Apple Silicon Macs (M1–M4+) running macOS 15 (Sequoia)+**. Intel Macs are not supported. **On Windows, see [windows/](windows/README.md)** (Chinese), which supports both the Gemini desktop app and Gemini web.
 
 ---
 
