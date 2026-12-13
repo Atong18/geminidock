@@ -1,6 +1,8 @@
+import atexit
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
+tempfile.tempdir = tempfile.mkdtemp(prefix="gdock-tests-")  # everything below goes in here and is removed at the end
+atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 os.environ["GEMINIDOCK_STATE_DIR"] = tempfile.mkdtemp(prefix="gdock-test-state-")
 
 from fake_gemini import REPORT, FakeGemini, block, done  # noqa: E402
