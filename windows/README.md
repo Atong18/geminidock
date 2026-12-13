@@ -1,81 +1,125 @@
 # GeminiDock for Windows
 
-把 Windows 上的 **Gemini 桌面端**或 **gemini.google.com 网页端**变成后台子代理。Antigravity、Claude Code、Codex、Cursor 等主 Agent 通过 MCP 或命令行派活，本机程序负责送任务书、盯进度、写入改动、跑验收命令，不合格就退回原对话返工。
-
-这是 [GeminiDock](https://github.com/hejingzhouai/geminidock)（macOS）的 Windows 移植。沿用了它的任务目录、末行 `DONE` 约定、会话绑定和自动续跑思路，执行引擎按 Windows 的情况重写。后台操作 Gemini 窗口的做法参考了 [geminidock-win](https://github.com/PAImouxing/geminidock-win)。
+让 Antigravity、Claude Code、Codex、Cursor 等主 Agent 把独立的活派给你的 **Gemini 桌面端**或 **gemini.google.com 网页端**，在后台写代码、补测试、改文档。改动由本机程序写回项目并运行验收命令，不合格就退回去改。
 
 ## 安装
 
-需要 Windows 10/11、Python 3.10 以上，以及已登录的 Gemini 桌面端，或已登录 Gemini 的 Chrome / Edge。没有其他依赖。
+需要 **Windows 10/11**、**Python 3.10 以上**，以及已登录的 Gemini 桌面端，或已登录 Gemini 的 Chrome / Edge。没有其他依赖。
+
+Windows 版在 `windows` 分支，克隆时要带上 `-b windows`：
 
 ```powershell
-cd windows
-.\build.ps1                                # 用系统自带的 C# 编译器生成 bin\uia-bridge.exe
-.\geminidock.cmd check                     # 检查窗口、登录和任务模式，不发消息
-.\geminidock.cmd setup antigravity         # 或 claude-code / codex / cursor / claude-desktop / print
+git clone -b windows https://github.com/Atong18/geminidock.git
+cd geminidock\windows
+.\build.ps1                         # 用系统自带的 C# 编译器生成 bin\uia-bridge.exe
+.\geminidock.cmd check              # 检查窗口、登录和任务模式，不发送消息
+.\geminidock.cmd setup antigravity  # 或 claude-code / codex / cursor / claude-desktop
 ```
 
-`setup` 修改已有配置前会先备份，完成后重启宿主即可。
+`setup` 会保留原有设置，改配置文件前先备份。完成后重启宿主生效，Claude Code 新开会话即可。其他宿主用 `setup print` 打印配置，自己粘贴。
 
-## 使用
+## 怎么触发
 
-在主 Agent 里直接说「让 Gemini 给 `src/parser.py` 补单元测试，跑通后告诉我」。命令行也可以：
+**用平常的话说就行，不需要输入 `/geminidock` 或 `@`。** 这个 MCP 服务只提供工具，由主 Agent 自己调用，没有斜杠命令，也没有 `@` 资源。
 
-```powershell
-.\geminidock.cmd template > brief.md       # 任务书模板：背景、目标、范围、验收标准
-.\geminidock.cmd dispatch --dir D:\proj --brief brief.md --file "src/parser.py" --allow "src/**" --allow "tests/**" --check "python -m pytest -q"
-.\geminidock.cmd followup <任务ID> "再补上空输入的测试"
-.\geminidock.cmd status
-.\geminidock.cmd revert <任务ID>           # 把改过的文件恢复到任务开始前
-```
+话里点名 `geminidock` 最稳，免得主 Agent 自己动手。下面几句可以直接照抄：
+
+- **派活**：用 geminidock 让 Gemini 给 `src/parser.py` 补单元测试，跑通后告诉我。
+- **限定范围和验收**：用 geminidock 让 Gemini 修复 `src/auth.py` 的超时问题，只允许改 `src/` 和 `tests/`，验收跑 `python -m pytest -q tests/test_auth.py`。
+- **指定账号**：用 geminidock 的 `web:Profile 3` 账号，让 Gemini 补全 `docs/api.md` 的接口说明。
+- **返工**：用 geminidock 在刚才那个任务里追问，再补上空输入和非法字符的测试。
+- **撤销**：用 geminidock 撤销刚才那个任务的改动。
+
+第一次调用时，宿主可能会问你是否允许使用这个工具，允许即可。背景、目标、范围和验收标准由主 Agent 整理成任务书，你说得越具体，结果越准。
+
+## 多账号
+
+用哪个账号由派活时的 `surface` 决定：
+
+| `surface` | 用哪个账号 |
+| :--- | :--- |
+| `auto`（默认） | 装了桌面端就用桌面端，没装才用网页端 |
+| `app` | 桌面端当前登录的账号，一次只有一个 |
+| `web` | 浏览器最近使用的用户 |
+| `web:Profile 3` | 指定的浏览器用户；默认用户写 `web:Default` |
+
+**添加一个网页账号**：
+
+1. 在 Chrome 里为这个 Google 账号新建一个用户（右上角头像 → 添加），在它的窗口里登录 `gemini.google.com`。
+2. 在同一个窗口打开 `chrome://version`，看「个人资料路径」的最后一段，例如 `Profile 3`。
+3. 运行 `.\geminidock.cmd check --surface "web:Profile 3"`，`ready` 为 `true` 就能用。
+4. 派活时说「用 `web:Profile 3` 账号」。
+
+**要知道的几点**：
+
+- **不会自动分配账号，也不会自动换号。** 每个任务派发时定下用哪个窗口，追问也留在原账号。遇到额度限制会报失败，由你决定等恢复还是换账号重派。
+- 想让几个账号一起干，直接告诉主 Agent 怎么分，例如「三个模块分别派给 `app`、`web:Profile 1` 和 `web:Profile 3`」。不同账号各有窗口和队列，可以同时跑。
+- 每个窗口默认同时跑 2 个任务；改同一目录的任务依次执行。
+- 同一个浏览器用户里登录了多个 Google 账号时，只会用其中的默认账号。
+- 装了 Chrome 就用 Chrome，没装才用 Edge。想改用 Edge，设置环境变量 `GEMINIDOCK_BROWSER`。
+
+## 常见情况
+
+| 现象 | 怎么处理 |
+| :--- | :--- |
+| 状态是 `needs_human` | 按提示处理：登录、关掉确认弹窗、切回原账号，或打开指定的对话。处理完任务自动继续，等待时间不计入时限 |
+| 提示没有「任务 / Task」模式 | 这个账号没有开通。取消任务，再用 `mode=chat` 重新派 |
+| 提示你正在使用窗口，或输入框里有没发出的内容 | 切到别的窗口，把没发出的内容发出或清空，任务自动继续 |
+| 提示「Gemini 实验性新界面」 | 这个账号的网页不接受后台填写，改用桌面端或别的账号 |
+| 一直「排队中」 | 同一窗口已有 2 个任务，或有任务正在改同一目录，等前面的完成 |
+| 验收不过，或改动写不进去 | 会自动退回修改，最多 3 轮；仍不合格就标为 `failed`，可以追问继续改，也可以撤销 |
+| 提示额度或频率受限 | 等额度恢复后追问继续，或换个账号重新派 |
+| 提示缺少 `uia-bridge.exe` | 在 `windows` 目录运行 `.\build.ps1` |
+
+## 哪些内容会发给 Gemini
+
+- **会发送**：任务书、项目文件列表（最多 400 条）、附上的文件，以及 Gemini 索要的项目内文本文件。
+- **不发送，也不写入**：`.env`、私钥、`credentials`、`secrets.*` 等密钥凭据类文件，以及 `.git` 目录。
+- **验收命令的输出会回传**，其中密钥类环境变量的值、常见令牌和私钥会先抹掉。
+- 写在普通源码里的密钥不会被识别，附文件前请自己留意。
+
+## 工具和命令行
 
 | MCP 工具 | 用途 |
 | :--- | :--- |
 | `dispatch` | 派新任务，立即返回 `task_id`。缺少背景、目标、范围或验收标准会被退回 |
-| `wait` / `status` | 等待结束，查看进度 |
-| `followup` | 在原对话里追问或要求返工 |
-| `cancel` / `revert` | 取消任务，撤销改动 |
-| `check` | 检查环境 |
+| `wait` / `status` | 等待结束；查看一个任务或最近 10 个任务的进度 |
+| `followup` | 任务结束后，在原对话里追问或要求返工 |
+| `cancel` / `revert` | 取消任务；把改过的文件恢复到任务开始前 |
+| `check` | 检查窗口、登录和任务模式，不发送消息 |
 
-## 它怎么工作
+不经过主 Agent，直接在 PowerShell 里用也可以：
 
-**Gemini 看不到这台电脑。** 任务书、项目文件列表和你指定的文件会随消息发给 Gemini，它也可以索要更多文件。它按固定格式回传改动，本机程序核对后写入项目。因此不需要公网隧道，App 和网页用同一套流程。`.env`、私钥、凭据类文件不会发送，也不会被写入；验收命令的输出会回传给 Gemini，其中的密钥类环境变量值和常见令牌会先抹掉。
+```powershell
+.\geminidock.cmd template > brief.md       # 任务书模板
+.\geminidock.cmd dispatch --dir D:\proj --brief brief.md --file "src/parser.py" --allow "src/**" --allow "tests/**" --check "python -m pytest -q"
+.\geminidock.cmd followup <任务ID> "再补上空输入的测试"
+.\geminidock.cmd status
+.\geminidock.cmd revert <任务ID>
+```
 
-**不串会话。** 每条消息开头带任务 ID 和轮次，回复里要有对应的 `GDOCK-DONE` 结束行才算完成。任务绑定 Gemini 的对话 ID，每次读取和发送前先核对，不一致就切回去，切不回去就停下来提示。填好任务书到点击发送之间，如果窗口被切到别的对话，会清掉填写的内容，稍后再发。
+## 工作原理
 
-**不重复分发。** 相同目录、相同任务书在进行中只会有一份。点击发送前先记录，中途崩溃后先去最近的对话里找那条消息，确认没发出才会重发；无法确认时会请你看一眼，不会自己再发一次。
+Gemini 看不到这台电脑。本机程序把任务书和需要的文件放进消息发过去，再按固定格式解析回复、写入项目、运行验收。因此不需要公网隧道，桌面端和网页端用同一套流程。
 
-**改动要么全写入，要么全不写。** 每轮改动先存成计划再写入。中途写不进去（例如文件被占用）会撤回本轮已写的部分；写到一半崩溃，接续时按计划补完，不会重复套用。
+<details>
+<summary>几项关键保证</summary>
 
-**持续监督。** 每个任务有独立的后台进程，宿主关掉也不受影响。进程意外退出后，其他任务或任何一次查询都会把它接上。Gemini 中途停下会催它继续，最多 2 次；改动写不进去或验收不过会退回修改，最多 3 轮。
+- **不串会话**：每条消息带任务 ID 和轮次，任务绑定 Gemini 的对话 ID 和账号，读取和发送前都先核对。填好内容后窗口若被切到别的对话，会清掉自己填的内容，稍后再发。
+- **不重复派发**：同一目录、同一任务书在进行中只保留一份。点击发送前先记录，崩溃后先去最近的对话里找那条消息；无法确认是否发出时请你看一眼，不会自己再发一次。
+- **改动要么全写入，要么全不写**：每轮改动先存成计划再写入。文件被占用时撤回本轮已写的部分；写到一半崩溃，接续时按计划补完。
+- **持续监督**：每个任务有独立的后台进程，关掉宿主不受影响。进程意外退出后，其他任务或任何一次查询都会把它接上。Gemini 中途停下会催它继续，最多 2 次。
+- **不打扰你**：不动鼠标、键盘和剪贴板。窗口被遮住或最小化时，只在操作的一两秒里停到屏幕最右侧露出 2 像素，随后恢复原位。
 
-**不打扰你。** 全程不抢焦点、不动鼠标键盘和剪贴板。窗口被遮住或最小化时 Chromium 会停止绘制，所以每次操作的一两秒里，窗口会停到屏幕最右侧只露 2 像素，随后恢复原来的位置和层级。你正在用 Gemini 窗口，或输入框里有没发出的内容时，它会等着。
-
-**需要你处理的事不代劳。** 登录、条款、确认弹窗会让任务进入 `needs_human`，你处理完自动继续，等待时间不计入时限。
-
-## 多 Agent 和多账号
-
-多个 Agent 可以同时接入，任务统一排队。每个窗口默认同时跑 2 个任务，改同一目录的任务依次执行。
-
-账号由派发时的 `surface` 指定，不会自动轮换：
-
-| `surface` | 含义 |
-| :--- | :--- |
-| `auto` | 装了桌面端就用桌面端，否则用网页端 |
-| `app` | 桌面端当前登录的账号 |
-| `web` | Chrome / Edge 最近使用的用户 |
-| `web:Profile 2` | 指定的浏览器用户，目录名见 `chrome://version` 的「个人资料路径」 |
-
-不同账号有各自的窗口和队列，可以同时跑。追问时发现窗口换了账号会停下来提示。
+</details>
 
 ## 限制
 
 - 任务模式思考较久，小任务通常要一两分钟；`mode=chat` 更快。
 - 单条消息默认上限 10 万字符，单个文件上限 200 KB，不支持二进制文件。
 - 网页端第一次打开窗口时会在前台闪一下。请不要把 Gemini 窗口放到别的虚拟桌面。
-- 部分账号的网页是 Gemini 实验性新界面，输入框不接受后台填写，`check` 会提示换账号或用桌面端。
 - 桌面端的「关联本地文件夹」还没有对所有账号开放，目前没有使用它。
-- 界面文字支持简体中文、繁体中文和英文。Gemini 改版可能需要更新 `gdock/page.py`。
+- 界面文字支持简体中文、繁体中文和英文。Gemini 改版后可能需要更新 `gdock/page.py`。
 
 ## 环境变量
 
@@ -86,10 +130,12 @@ cd windows
 | `GEMINIDOCK_BROWSER` | 自动查找 | 浏览器程序路径 |
 | `GEMINIDOCK_STATE_DIR` | `%LOCALAPPDATA%\geminidock` | 任务状态目录 |
 
-## 开发
+## 开发与来源
 
 ```powershell
 python -m unittest discover -s tests       # 用模拟的 Gemini 窗口，不需要登录
 ```
 
-`uia_bridge.cs` 只提供读取窗口、点击、填写等基本操作；`page.py` 识别界面，`gemini.py` 操作窗口，`protocol.py` 定义收发格式，`workspace.py` 读写项目，`engine.py` 监督任务，`store.py` 保存状态。
+`uia_bridge.cs` 提供读取窗口、点击、填写等基本操作；`gdock/` 里 `page.py` 识别界面，`gemini.py` 操作窗口，`protocol.py` 定义收发格式，`workspace.py` 读写项目，`engine.py` 监督任务，`store.py` 保存状态。
+
+这是 [GeminiDock](https://github.com/hejingzhouai/geminidock)（macOS）的 Windows 移植，沿用了它的任务目录、`DONE` 约定、会话绑定和自动续跑思路，执行引擎按 Windows 的情况重写。后台操作窗口的做法参考了 [geminidock-win](https://github.com/PAImouxing/geminidock-win)。
