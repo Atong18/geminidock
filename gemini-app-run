@@ -767,6 +767,39 @@ def should_attempt_auto_restart(now_ts: float | None = None) -> bool:
     return is_slow
 
 
+def inspect_composer_draft(include_text: bool = False) -> tuple[bool, int, str]:
+    """只读检查 Gemini 主窗口输入框是否存在未发送草稿（不激活窗口、不碰剪贴板）。"""
+    cmd = ["composer-ready"]
+    if include_text:
+        cmd.append("--include-draft")
+    try:
+        code, data = run_helper_json(cmd, timeout_sec=5.0)
+    except Exception:
+        return False, 0, ""
+    if code != 0 or not isinstance(data, dict):
+        return False, 0, ""
+    has_draft = bool(data.get("composer_has_draft"))
+    draft_len = int(data.get("composer_draft_len") or 0)
+    draft_text = str(data.get("composer_draft_text") or "")
+    return has_draft, draft_len, draft_text
+
+
+def backup_composer_draft(draft_text: str) -> Path | None:
+    """强制故障重启前将未发送草稿落盘到状态目录（0600 权限，不动系统剪贴板）。"""
+    if not draft_text or not draft_text.strip():
+        return None
+    try:
+        ensure_state_dirs()
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = STATE_DIR / f"draft-backup-{ts}-{os.getpid()}.txt"
+        fd = os.open(str(backup_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(draft_text)
+        return backup_path
+    except OSError:
+        return None
+
+
 def maybe_auto_restart_gemini_app_locked(
     pool: dict,
     *,
@@ -775,8 +808,8 @@ def maybe_auto_restart_gemini_app_locked(
 ) -> tuple[bool, dict]:
     """在持有 dispatch.lock 时检查 App 健康度并按需执行自动重启恢复。
     触发条件（冷却期外）：
-    1) evaluate_app_slow() 命中（无论是否有 busy 会话，重启后会自动续跑 busy 会话）
-    2) App 进程运行时长超过 APP_MAX_UPTIME_SEC 且当前无 busy 会话（主动预防）
+    1) evaluate_app_slow() 命中（无论是否有 busy 会话，重启后会自动续跑 busy 会话；重启前若有草稿先落盘备份）
+    2) App 进程运行时长超过 APP_MAX_UPTIME_SEC 且当前无 busy 会话且输入框无未发送草稿（主动预防）
     """
     if not is_auto_restart_enabled():
         return False, {"skipped": "disabled"}
@@ -791,16 +824,26 @@ def maybe_auto_restart_gemini_app_locked(
     is_slow, slow_reason, details = evaluate_app_slow(since_ts=last_ts)
     reason = ""
     before_timing = ""
+    draft_backup_path: Path | None = None
     if is_slow:
         reason = slow_reason
         if details.get("reason_type") == "conv_status_slow":
             before_timing = f"conv-status 中位数 {details['conv_status_median_sec']:.1f}s"
         else:
             before_timing = f"连续 {details.get('timeout_streak', SLOW_DISPATCH_TIMEOUT_STREAK)} 次 dispatch 超时"
+        has_draft, draft_len, draft_text = inspect_composer_draft(include_text=True)
+        if has_draft:
+            draft_backup_path = backup_composer_draft(draft_text)
+            if draft_backup_path is not None:
+                eprint(f"[gemini-app-run] 检测到输入框未发送草稿（{draft_len} 字），故障重启前已备份至 {draft_backup_path}")
     else:
         uptime_sec = get_gemini_app_uptime_sec()
         max_uptime = get_app_max_uptime_sec()
         if uptime_sec is not None and uptime_sec >= max_uptime and not has_busy_pool_convs(pool):
+            has_draft, draft_len, _ = inspect_composer_draft(include_text=False)
+            if has_draft:
+                eprint(f"[gemini-app-run] 跳过主动预防重启：检测到 Gemini 输入框存在未发送草稿（{draft_len} 字），待发送或清空后再重启。")
+                return False, {"skipped": "composer_draft", "draft_len": draft_len}
             reason = f"主动预防：App 已连续运行 {fmt_duration(uptime_sec)}（超过 {fmt_duration(max_uptime)}）且无 busy 会话"
             cs_med = details.get("conv_status_median_sec")
             cs_cnt = int(details.get("sample_count") or 0)
@@ -844,6 +887,7 @@ def maybe_auto_restart_gemini_app_locked(
         "elapsed_sec": round(elapsed, 2),
         "resumed_count": resumed_count,
         "total_busy": total_busy,
+        "draft_backup_path": str(draft_backup_path) if draft_backup_path else "",
     }
 
 
@@ -2126,6 +2170,23 @@ def cmd_pool_free(args) -> int:
     return 0 if free_count > 0 else 1
 
 
+def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
+    """当 prepare-pool-slot 未确认槽位已回复完 OK 时，补做短轮询等待其变为真正空闲。"""
+    if not cid or max_wait_sec <= 0:
+        return True
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline:
+        chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=10.0)
+        if chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
+            if not chk_data.get("in_progress") and not chk_data.get("needs_attention"):
+                return True
+        else:
+            # 假 helper 或无法读取侧边栏时不无限卡住
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def cmd_prepare_pool(args) -> int:
     if not args.dir:
         eprint("错误：prepare-pool 必须指定 --dir <父目录>")
@@ -2143,6 +2204,9 @@ def cmd_prepare_pool(args) -> int:
             if code == 0 and data.get("ok"):
                 cid = data.get("conv_id") or ""
                 mount_dir = data.get("mount_dir") or str(target)
+                slot_idle_ready = data.get("slot_idle_ready")
+                if cid and slot_idle_ready is False:
+                    slot_idle_ready = wait_prepared_slot_idle(cid, max_wait_sec=15.0)
                 if cid:
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
@@ -2156,7 +2220,8 @@ def cmd_prepare_pool(args) -> int:
                     }
                     save_pool(pool)
                 created += 1
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}")
+                suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
             else:
                 eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
                 return code if code != 0 else 13

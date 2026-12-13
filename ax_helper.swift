@@ -102,6 +102,10 @@ struct JSONResult: Codable {
     var model_tier: String?
     var model_readable: Bool?
     var composer_ready: Bool?
+    var composer_has_draft: Bool?
+    var composer_draft_len: Int?
+    var composer_draft_text: String?
+    var slot_idle_ready: Bool?
     var step_timings_ms: [String: Double]?
 }
 
@@ -1043,8 +1047,13 @@ func selectReusableMountedConversation(
         }
 
         let settled = waitUntil(timeoutSec: kConvSwitchTimeoutSec, intervalMs: 60) {
-            guard let w2 = getMainWindow(axApp) else { return false }
-            return findComposerTextArea(w2) != nil
+            guard let w2 = getMainWindow(axApp),
+                  findComposerTextArea(w2) != nil else { return false }
+            if let curBtn = findSidebarConversationById(w2, convId: cand.item.id) {
+                let st = isElementOrRowSelected(curBtn.element)
+                return st.btnSelected || st.btnValueSelected || st.parentRowSelected
+            }
+            return false
         }
         if !settled { continue }
         usleep(120_000) // 依据: 等待右侧正文与目录芯片完成渲染; 实测: 80-120ms 稳定
@@ -1059,7 +1068,8 @@ func selectReusableMountedConversation(
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
             }
         } else {
-            if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) {
+            if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) &&
+               conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
             }
         }
@@ -1362,6 +1372,45 @@ func restoreDesktopAfterFolderMenu(
 }
 
 /// 仅用于显式一次性 prepare-pool 建槽或显式传 --allow-folder-menu。
+func formatFolderMenuMissingOutcome(
+    targetCanonical: String,
+    authorizedFolders: [String],
+    menuPaths: [String],
+    prevAppName: String
+) -> FolderConnectOutcome {
+    let authList = authorizedFolders.sorted().joined(separator: ", ")
+    let menuList = menuPaths.joined(separator: ", ")
+    let targetAuthorized = findBestConnectedRoot(targetCanonical: targetCanonical, roots: authorizedFolders) != nil
+    if targetAuthorized && menuPaths.isEmpty {
+        return FolderConnectOutcome(
+            ok: false,
+            mode: "menu_empty",
+            mountDir: "",
+            foregroundSec: 0,
+            prevAppName: prevAppName,
+            error: "目标目录 \(targetCanonical) 已在 Gemini 授权列表中（已授权：\(authList)），但文件夹菜单为空（菜单未就绪，常见于 Gemini.app 冷启动或主窗口尚未唤醒）。请切到 Gemini.app 主窗口激活一次界面（或手动点一次输入框/文件夹按钮）后重试。"
+        )
+    }
+    if targetAuthorized {
+        return FolderConnectOutcome(
+            ok: false,
+            mode: "menu_mismatch",
+            mountDir: "",
+            foregroundSec: 0,
+            prevAppName: prevAppName,
+            error: "目标目录 \(targetCanonical) 已在 Gemini 授权列表中（已授权：\(authList)），但当前文件夹菜单未出现匹配项（菜单项：\(menuList)）。请切到 Gemini.app 确认当前登录账号及「设置 -> 任务 -> 关联的文件夹」状态，必要时重启 Gemini.app 后重试。"
+        )
+    }
+    return FolderConnectOutcome(
+        ok: false,
+        mode: "unconnected",
+        mountDir: "",
+        foregroundSec: 0,
+        prevAppName: prevAppName,
+        error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 任务 -> 关联的文件夹」添加父目录后重试。"
+    )
+}
+
 func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
     let targetCanonical = canonicalPath(targetDir)
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
@@ -1412,15 +1461,11 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
     }
 
     guard let matchedPath = pick.matchedPath else {
-        let authList = authorizedSet.sorted().joined(separator: ", ")
-        let menuList = pick.availablePaths.joined(separator: ", ")
-        return FolderConnectOutcome(
-            ok: false,
-            mode: "unconnected",
-            mountDir: "",
-            foregroundSec: 0,
-            prevAppName: prevName,
-            error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 已连接的文件夹」添加父目录后重试。"
+        return formatFolderMenuMissingOutcome(
+            targetCanonical: targetCanonical,
+            authorizedFolders: Array(authorizedSet),
+            menuPaths: pick.availablePaths,
+            prevAppName: prevName
         )
     }
 
@@ -1658,6 +1703,39 @@ guard let cmd = args.first else {
         ok: false,
         code: 2,
         error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+    ))
+}
+
+if cmd == "self-test-folder-menu-error" {
+    var targetDir = ""
+    var authRaw = ""
+    var menuRaw = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--dir", i + 1 < args.count {
+            targetDir = args[i + 1]; i += 2
+        } else if args[i] == "--authorized", i + 1 < args.count {
+            authRaw = args[i + 1]; i += 2
+        } else if args[i] == "--menu", i + 1 < args.count {
+            menuRaw = args[i + 1]; i += 2
+        } else {
+            i += 1
+        }
+    }
+    let auths = authRaw.split(separator: ",").map { canonicalPath(String($0)) }.filter { !$0.isEmpty }
+    let menus = menuRaw.split(separator: ",").map { canonicalPath(String($0)) }.filter { !$0.isEmpty }
+    let out = formatFolderMenuMissingOutcome(
+        targetCanonical: canonicalPath(targetDir),
+        authorizedFolders: auths,
+        menuPaths: menus,
+        prevAppName: ""
+    )
+    emitAndExit(JSONResult(
+        ok: out.ok,
+        code: 13,
+        error: out.error,
+        folder_mode: out.mode,
+        target_dir: canonicalPath(targetDir)
     ))
 }
 
@@ -1912,13 +1990,16 @@ if !trusted {
 }
 
 if cmd == "composer-ready" {
+    let includeDraft = args.contains("--include-draft")
     guard let app = getGeminiApp() else {
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
             error: "Gemini.app 未运行",
             gemini_running: false,
-            composer_ready: false
+            composer_ready: false,
+            composer_has_draft: false,
+            composer_draft_len: 0
         ))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -1928,18 +2009,27 @@ if cmd == "composer-ready" {
             code: 11,
             error: "未找到 Gemini 主窗口",
             gemini_running: true,
-            composer_ready: false
+            composer_ready: false,
+            composer_has_draft: false,
+            composer_draft_len: 0
         ))
     }
     let contentRoot = findContentContainer(mw) ?? mw
-    let hasComposer = (findComposerTextArea(contentRoot) != nil) || (contentRoot !== mw && findComposerTextArea(mw) != nil)
+    let composer = findComposerTextArea(contentRoot) ?? (contentRoot !== mw ? findComposerTextArea(mw) : nil)
+    let hasComposer = (composer != nil)
+    let draftRaw = composer.map { axString($0, kAXValueAttribute) } ?? ""
+    let draftTrimmed = draftRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasDraft = !draftTrimmed.isEmpty
     emitAndExit(JSONResult(
         ok: hasComposer,
         code: hasComposer ? 0 : 11,
         message: hasComposer ? "主窗口输入框已就绪" : "主窗口输入框(AXTextArea)尚未就绪",
         error: hasComposer ? nil : "主窗口输入框(AXTextArea)尚未就绪",
         gemini_running: true,
-        composer_ready: hasComposer
+        composer_ready: hasComposer,
+        composer_has_draft: hasDraft,
+        composer_draft_len: draftTrimmed.count,
+        composer_draft_text: (includeDraft && hasDraft) ? draftRaw : nil
     ))
 }
 
@@ -2073,10 +2163,40 @@ if cmd == "prepare-pool-slot" {
         }
         return false
     }
+    var slotIdleReady = false
+    if !newConvId.isEmpty {
+        let idleWaitSec: Double = {
+            if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC"],
+               let val = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+               val >= 0.0 {
+                return val
+            }
+            return 25.0
+        }()
+        // 等待 UI 将刚发出的初始化消息状态刷新到侧边栏 / stop_button，再轮询直至 "OK" 回复结束变为真正空闲
+        if idleWaitSec > 0.0 {
+            usleep(350_000)
+            slotIdleReady = waitUntil(timeoutSec: idleWaitSec, intervalMs: 250) {
+                guard let w3 = getMainWindow(axApp) else { return false }
+                guard let item = findSidebarConversationById(w3, convId: newConvId) else { return false }
+                if isSidebarItemBusyOrNeedsAttention(item.desc) { return false }
+                let sel = isElementOrRowSelected(item.element)
+                let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+                if isSelected {
+                    let stopRoot = findContentContainer(w3) ?? w3
+                    let stopDepth = (stopRoot === w3) ? 18 : 14
+                    if axFind(stopRoot, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+    }
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
-        message: "已预建挂载 \(bestRoot) 的复用会话槽位",
+        message: slotIdleReady ? "已预建挂载 \(bestRoot) 的空闲复用会话槽位" : "已预建挂载 \(bestRoot) 的复用会话槽位（仍在等待初始化回复结束）",
         folder_mode: conn.mode,
         mount_dir: bestRoot,
         target_dir: absDir,
@@ -2087,7 +2207,8 @@ if cmd == "prepare-pool-slot" {
         desktop_restored: r.restored,
         gemini_prev_state: snapshot.geminiPrevState,
         restore_steps: r.steps,
-        restore_sec: r.elapsedSec
+        restore_sec: r.elapsedSec,
+        slot_idle_ready: slotIdleReady
     ))
 }
 

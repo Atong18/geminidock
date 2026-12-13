@@ -2862,6 +2862,7 @@ function run(argv) {
         os.environ["GEMINI_APP_RUN_ENABLE_AUTO_RESTART"] = "1"
         try:
             mod.get_gemini_app_uptime_sec = lambda: 80000.0
+            mod.inspect_composer_draft = lambda include_text=False: (False, 0, "")
             restart_calls = []
             mod.restart_gemini_app_process = lambda probe_conv_id="": (
                 restart_calls.append(probe_conv_id) or (True, "重启后 dump 1.2s", 2.8)
@@ -2902,6 +2903,112 @@ function run(argv) {
                 os.environ.pop("GEMINI_APP_RUN_ENABLE_AUTO_RESTART", None)
             else:
                 os.environ["GEMINI_APP_RUN_ENABLE_AUTO_RESTART"] = old_env
+
+    def test_preventive_restart_skips_with_composer_draft_and_slow_restart_backs_up_draft(self):
+        """主动预防重启检测到输入框草稿时跳过；故障慢速重启前将草稿安全落盘备份（0600）。"""
+        mod = self._load_cli_module(self.state_dir)
+        old_env = os.environ.get("GEMINI_APP_RUN_ENABLE_AUTO_RESTART")
+        os.environ["GEMINI_APP_RUN_ENABLE_AUTO_RESTART"] = "1"
+        try:
+            mod.get_gemini_app_uptime_sec = lambda: 80000.0
+            draft_text = "还没发出去的重要提示词草稿"
+            mod.inspect_composer_draft = lambda include_text=False: (
+                True, len(draft_text), draft_text if include_text else ""
+            )
+            restart_calls = []
+            mod.restart_gemini_app_process = lambda probe_conv_id="": (
+                restart_calls.append(probe_conv_id) or (True, "重启后 dump 1.0s", 2.0)
+            )
+            mod.record_app_restart_event = lambda *a, **kw: True
+
+            idle_pool = {"conversations": {}}
+            restarted, info = mod.maybe_auto_restart_gemini_app_locked(idle_pool)
+            self.assertFalse(restarted)
+            self.assertEqual(info.get("skipped"), "composer_draft")
+            self.assertEqual(info.get("draft_len"), len(draft_text))
+            self.assertEqual(len(restart_calls), 0)
+
+            # 注入慢速样本触发故障重启：允许重启但必须先把草稿落盘备份
+            for dur in (25.0, 26.0, 24.0, 28.0, 25.0):
+                mod.record_helper_metric("conv-status", dur, ok=True, timeout=False, code=0)
+            restarted_slow, info_slow = mod.maybe_auto_restart_gemini_app_locked(idle_pool)
+            self.assertTrue(restarted_slow)
+            self.assertEqual(len(restart_calls), 1)
+            backup_path = Path(info_slow.get("draft_backup_path") or "")
+            self.assertTrue(backup_path.is_file(), f"缺少草稿备份文件: {info_slow}")
+            self.assertEqual(backup_path.read_text(encoding="utf-8"), draft_text)
+            self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
+        finally:
+            if old_env is None:
+                os.environ.pop("GEMINI_APP_RUN_ENABLE_AUTO_RESTART", None)
+            else:
+                os.environ["GEMINI_APP_RUN_ENABLE_AUTO_RESTART"] = old_env
+
+    def test_prepare_pool_waits_for_slot_idle_when_helper_reports_not_idle(self):
+        """prepare-pool-slot 返回 slot_idle_ready=false 时，cmd_prepare_pool 补轮询直至槽位空闲再返回。"""
+        mod = self._load_cli_module(self.state_dir)
+        calls = []
+        status_seq = iter([
+            (0, {"ok": True, "conv_found": True, "in_progress": True, "needs_attention": False}),
+            (0, {"ok": True, "conv_found": True, "in_progress": False, "needs_attention": False}),
+        ])
+
+        def fake_run_helper(args, timeout_sec=None):
+            calls.append(list(args))
+            if args[0] == "prepare-pool-slot":
+                return 0, {
+                    "ok": True,
+                    "code": 0,
+                    "conv_id": "sidebar.conversation.c_waitidle01",
+                    "mount_dir": str(self.parent_a),
+                    "slot_idle_ready": False,
+                }
+            if args[0] == "conv-status":
+                return next(status_seq)
+            return 0, {"ok": True}
+
+        mod.run_helper_json = fake_run_helper
+        orig_sleep = mod.time.sleep
+        mod.time.sleep = lambda _s: None
+        try:
+            ns = mod.argparse.Namespace(dir=str(self.parent_a), count=1)
+            rc = mod.cmd_prepare_pool(ns)
+            self.assertEqual(rc, 0)
+            conv_status_calls = [c for c in calls if c[0] == "conv-status"]
+            self.assertEqual(len(conv_status_calls), 2, f"应轮询到空闲为止: {calls}")
+            pool = mod.load_pool()
+            self.assertIn("sidebar.conversation.c_waitidle01", pool["conversations"])
+        finally:
+            mod.time.sleep = orig_sleep
+
+    def test_native_helper_folder_menu_error_distinguishes_menu_empty_from_unconnected(self):
+        """原生 helper 明确区分「已授权但菜单为空(未就绪)」「已授权但菜单不匹配」与「目录未授权」。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        r_empty = subprocess.run(
+            [str(HELPER_BIN), "self-test-folder-menu-error", "--dir", str(self.child_a), "--authorized", str(self.parent_a), "--menu", ""],
+            capture_output=True, text=True,
+        )
+        d_empty = json.loads(r_empty.stdout.strip())
+        self.assertEqual(r_empty.returncode, 13)
+        self.assertEqual(d_empty["folder_mode"], "menu_empty")
+        self.assertIn("菜单为空", d_empty["error"])
+        self.assertIn("唤醒", d_empty["error"])
+
+        r_mis = subprocess.run(
+            [str(HELPER_BIN), "self-test-folder-menu-error", "--dir", str(self.child_a), "--authorized", str(self.parent_a), "--menu", str(self.unconnected)],
+            capture_output=True, text=True,
+        )
+        d_mis = json.loads(r_mis.stdout.strip())
+        self.assertEqual(d_mis["folder_mode"], "menu_mismatch")
+        self.assertIn("未出现匹配项", d_mis["error"])
+
+        r_unconn = subprocess.run(
+            [str(HELPER_BIN), "self-test-folder-menu-error", "--dir", str(self.unconnected), "--authorized", str(self.parent_a), "--menu", str(self.parent_a)],
+            capture_output=True, text=True,
+        )
+        d_unconn = json.loads(r_unconn.stdout.strip())
+        self.assertEqual(d_unconn["folder_mode"], "unconnected")
+        self.assertIn("不在任何已连接父目录内", d_unconn["error"])
 
     def test_restart_resumes_busy_conversations(self):
         """重启后对池里状态为 busy 的会话逐个触发已有的续跑逻辑。"""
