@@ -36,6 +36,7 @@ static class UiaBridge
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
@@ -151,6 +152,13 @@ static class UiaBridge
                     var done = Restore(rec);
                     if ((bool)done["ok"]) parked.Remove(h);
                     return done;
+                }
+            case "close": // ask a window to close and wait until it is gone
+                {
+                    IntPtr h = new IntPtr(Convert.ToInt64(r["hwnd"]));
+                    PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                    for (int n = 0; n < 60 && IsWindow(h); n++) Thread.Sleep(50);
+                    return new Dictionary<string, object> { { "closed", !IsWindow(h) } };
                 }
             case "yield_focus": // give the foreground back to whatever was in front before this window opened
                 {

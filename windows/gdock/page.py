@@ -17,15 +17,17 @@ def _names(*names: str) -> frozenset[str]:
 
 NEW_CHAT = _names("发起新对话", "New chat", "發起新對話", "新對話")
 TASK = _names("任务", "Task", "任務")
-CHAT = _names("对话", "Chat", "對話")
+CHAT = _names("对话", "聊天", "Chat", "對話")
 SEND = _names("发送", "Send message", "Send", "提交", "Submit", "傳送", "傳送訊息")
 STOP = _names("停止回答", "停止生成", "停止", "Stop response", "Stop generating", "Stop", "停止回覆", "停止產生")
 OPEN_SIDEBAR = _names("打开边栏", "Open sidebar", "Main menu", "Expand menu", "主菜单", "開啟側欄", "主選單")
+CLOSE_SIDEBAR = _names("关闭边栏", "Close sidebar", "關閉側欄")
 SIGN_IN = _names("登录", "Sign in", "登入")
 
 _CONV = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([0-9a-f]{8,})")
 _MARK = re.compile(r"\[GDOCK task=(\S+) round=(\d+)\]")
-_ACCOUNT = re.compile(r"^Google (?:账号|帳戶|帐号|Account)\s*[：:].*?\(([^()\s]+@[^()\s]+)\)", re.S)
+_ACCOUNT = re.compile(r"^Google (?:[账帐][号户]|帳[號戶]|Account)\s*[：:].*?\(([^()\s]+@[^()\s]+)\)(.*)", re.S)
+_MODEL = re.compile(r"(?:mode picker, currently|模式选择器，当前(?:模式|设置)为|模式挑選器，目前(?:模式|設定)為)(.+)", re.I)
 _LIMIT = re.compile(r"(已达到.{0,20}(上限|限额)|用量.{0,8}(已用完|达到上限)|reached your .{0,40}limit|limit resets|try again (later|after|at) )", re.I)
 
 
@@ -47,6 +49,8 @@ class Page:
     conv_id: str = ""
     account: str = ""  # short hash, never the address itself
     account_label: str = ""  # masked, for messages
+    plan: str = ""  # "Ultra", "Pro", "Plus", "Free"; only the sidebar shows it
+    model: str = ""  # what the model picker is set to
     mode: str = ""
     generating: bool = False
     signed_out: bool = False
@@ -59,6 +63,7 @@ class Page:
     task_button: int | None = None
     chat_button: int | None = None
     sidebar_button: int | None = None
+    covered_by: int | None = None  # button that closes a sidebar lying over the conversation (narrow windows)
     conversations: dict[str, int] = field(default_factory=dict)  # conversation id -> link element
     turns: list[Turn] = field(default_factory=list)
     foreign_turn_last: bool = False
@@ -100,7 +105,7 @@ def read_page(items: list[dict]) -> Page:
     dialog_until = None
     dialog: list[str] = []
 
-    status_line = ""
+    status_line, member, overlay = "", False, False
     for o in items:
         kind, name, cls = o["type"], o.get("name", ""), o.get("cls", "")
         if "processing-state" in cls:
@@ -125,7 +130,13 @@ def read_page(items: list[dict]) -> Page:
                 address = m.group(1).lower()
                 page.account = hashlib.sha256(address.encode()).hexdigest()[:12]
                 page.account_label = _mask(address)
+                tail = m.group(2).strip()
+                if kind == "link":  # "Google Account: Name (address) Pro" at the foot of the sidebar
+                    page.plan = tail or "Free"
+                elif tail:  # the round button at the top only says that it is a paying member
+                    member = True
 
+        overlay = overlay or "mat-drawer-over" in cls
         if "mat-mdc-dialog" in cls or "mdc-dialog__surface" in cls:
             dialog_until = True
         if dialog_until and kind in ("text", "button") and name.strip() and "ql-" not in cls:
@@ -140,6 +151,9 @@ def read_page(items: list[dict]) -> Page:
         if kind in ("link", "button") and label in SIGN_IN and "menu" not in cls:
             page.signed_out = True
         if kind == "button":
+            m = _MODEL.search(name.strip())
+            if m:
+                page.model = m.group(1).strip(' “”"「」')
             if label in NEW_CHAT and page.new_chat is None:
                 page.new_chat = i
             elif label in TASK and "segmented" in cls:
@@ -155,6 +169,8 @@ def read_page(items: list[dict]) -> Page:
             elif label in STOP and usable:
                 page.stop = i
                 page.generating = True
+            elif overlay and label in CLOSE_SIDEBAR:
+                page.covered_by = i
             elif label in OPEN_SIDEBAR and page.sidebar_button is None and "menu-btn" not in cls and o.get("expand", 0) == 0:
                 page.sidebar_button = i
         elif kind == "edit" and "ql-editor" in cls:
@@ -188,6 +204,8 @@ def read_page(items: list[dict]) -> Page:
                 current.segments.append(("text", name.strip()))
 
     page.dialog = " / ".join(dialog)[:400]
+    if member and page.plan == "Free":
+        page.plan = "Paid"
     if page.turns:
         m = _LIMIT.search(page.turns[-1].text()[-1500:])
         if m:

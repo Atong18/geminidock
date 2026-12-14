@@ -17,6 +17,10 @@ class WindowUnavailable(GdockError):
     code = "window_unavailable"
 
 
+class WindowBusy(WindowUnavailable):
+    """Another task is using the window. Nothing is wrong with it."""
+
+
 class UserBusy(GdockError):
     """The person is using that window; try again later instead of getting in the way."""
 
@@ -27,6 +31,18 @@ class NeedsHuman(GdockError):
     """Only the person can clear this: sign-in, consent, confirmation card, wrong account."""
 
     code = "needs_human"
+
+
+class AccountBlocked(NeedsHuman):
+    """As above, and it stops every task on this account: not signed in, or a dialog in the way."""
+
+
+class AccountChanged(GdockError):
+    """The account that was chosen for a task may not be used any more: someone else signed in, or it was switched off."""
+
+
+class NoTaskMode(AccountBlocked):
+    """The account works, but only for mode=chat."""
 
 
 class UnsupportedLayout(GdockError):

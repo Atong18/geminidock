@@ -20,6 +20,15 @@ def show(data: dict) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def show_accounts(out: dict) -> None:
+    for a in out["accounts"]:
+        print("  ".join(x for x in (f"{a['surface']:<16}", f"{a['plan'] or '-':<6}", a["account"], a["model"] and f"模型 {a['model']}", a["state"], a["running"] and f"正在跑 {a['running']} 个任务") if x))
+    if out.get("left_open"):
+        print(f"这些窗口正在使用或没能关掉，还开着：{'、'.join(out['left_open'])}", file=sys.stderr)
+    if out.get("note"):
+        print(out["note"], file=sys.stderr)
+
+
 def follow(store: Store, task_id: str) -> int:
     last = None
     while True:
@@ -66,6 +75,10 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_parser(name, help=text).add_argument("task_id")
     sub.add_parser("status", help="查看进度").add_argument("task_id", nargs="?")
     sub.add_parser("check", help="检查环境，不发送消息").add_argument("--surface", default="auto")
+    ac = sub.add_parser("accounts", help="列出可用账号；第一次会逐个打开浏览器用户识别套餐")
+    ac.add_argument("--rescan", action="store_true", help="重新识别所有账号")
+    ac.add_argument("--enable", action="append", default=[], metavar="SURFACE", help="恢复参与自动分配，可重复")
+    ac.add_argument("--disable", action="append", default=[], metavar="SURFACE", help="不参与自动分配，可重复")
     sub.add_parser("template", help="打印任务书模板")
     sub.add_parser("mcp", help="以 stdio MCP 服务运行")
     s = sub.add_parser("setup", help="把 MCP 服务接入宿主 Agent")
@@ -94,6 +107,10 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "followup":
             text = Path(a.text[1:]).read_text("utf-8-sig") if a.text.startswith("@") else a.text
             out = api.followup(store, a.task_id, text, files=a.file, checks=a.check)
+        elif a.cmd == "accounts":
+            seen = lambda s, r: print(f"{s}: {r.get('plan') or '套餐未知' if r['ready'] else r['problem']}", file=sys.stderr, flush=True)  # noqa: E731
+            show_accounts(api.list_accounts(store, a.rescan, a.enable, a.disable, budget=float("inf"), progress=seen))
+            return 0
         elif a.cmd == "wait":
             return follow(store, a.task_id)
         else:

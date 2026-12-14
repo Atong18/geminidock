@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -18,8 +19,8 @@ tempfile.tempdir = tempfile.mkdtemp(prefix="gdock-tests-")  # everything below g
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 os.environ["GEMINIDOCK_STATE_DIR"] = tempfile.mkdtemp(prefix="gdock-test-state-")
 
-from fake_gemini import REPORT, FakeGemini, block, done  # noqa: E402
-from gdock import api, engine, gemini, mcp, setup, workspace  # noqa: E402
+from fake_gemini import REPORT, FakeBridge, FakeGemini, block, done  # noqa: E402
+from gdock import accounts, api, engine, gemini, mcp, setup, store, workspace  # noqa: E402
 from gdock.bridge import Bridge, BridgeDead  # noqa: E402
 from gdock.errors import BadRequest, GdockError, LeaseLost  # noqa: E402
 from gdock.page import decode_code, read_page  # noqa: E402
@@ -51,6 +52,24 @@ class PageTests(unittest.TestCase):
 
     def test_experimental_layout_is_recognised(self):
         self.assertTrue(read_page([{"i": 0, "type": "button", "name": "Selected model: Hydrogen", "aid": "base-ui-_r_b_"}]).unsupported)
+
+    def test_plan_and_model(self):
+        """Wordings seen on real accounts."""
+        foot = lambda name: {"i": 1, "type": "link", "name": name, "cls": "mavatar-footer-left"}  # noqa: E731
+        top = lambda name: {"i": 0, "type": "button", "name": name, "cls": "gb_C"}  # noqa: E731
+        for items, plan in (([foot("Google 账号：T (a@b.com) Ultra")], "Ultra"), ([top("Google Account: T \n(a@b.com), Google membership"), foot("Google Account: T (a@b.com) Pro")], "Pro"),
+                            ([top("Google 帐户： T \n(a@b.com)"), foot("Google Account: T (a@b.com)")], "Free"), ([top("Google 账号： T \n(a@b.com), Google One 会员"), foot("Google 账号：T (a@b.com)")], "Paid"),
+                            ([top("Google Account: T (a@b.com), Google membership")], "")):
+            page = read_page(items)
+            self.assertEqual((page.plan, page.account_label), (plan, "a***@b.com"), items)
+        self.assertEqual([accounts.rank(p) for p in ("Google AI Ultra", "Pro", "Plus", "Paid", "Free", "")], [4, 3, 2, 1, 0, 0])
+        for name, model in (("打开模式选择器，当前模式为“Carbon”", "Carbon"), ("打开模式选择器，当前设置为自动", "自动"), ("Open mode picker, currently Gemini Neon", "Gemini Neon")):
+            self.assertEqual(read_page([{"i": 0, "type": "button", "name": name}]).model, model)
+
+    def test_sidebar_over_the_conversation(self):
+        items = [{"i": 0, "type": "group", "name": "Side Navigation", "cls": "mat-drawer mat-drawer-over"}, {"i": 1, "type": "button", "name": "Close sidebar", "expand": 1}]
+        self.assertEqual(read_page(items).covered_by, 1)
+        self.assertIsNone(read_page(items[1:]).covered_by)
 
     def test_code_newlines(self):
         self.assertEqual(decode_code("\na\n\nb\n\n\nc\n\n\n\n\nd\n\n"), "a\nb\n\nc\n\n\n\nd")
@@ -298,12 +317,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(notes), 3)
 
 
-class EngineTests(unittest.TestCase):
+class TaskCase(unittest.TestCase):
     """Whole tasks against the simulated window."""
 
     def setUp(self):
         self.store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")
-        patches = [mock.patch.object(gemini, "app_path", lambda: Path("x")), mock.patch.object(gemini.Ui, "ready", _quick_ready)]
+        patches = [mock.patch.object(gemini, "app_path", lambda: Path("x")), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -327,6 +346,8 @@ class EngineTests(unittest.TestCase):
         out = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=self.start(page), **{"surface": "app", "files": ["a.py"], **kw})
         return root, api.wait(self.store, out["task_id"], 40)
 
+
+class EngineTests(TaskCase):
     def test_edit_checks_and_rework(self):
         """First answer fails the check, the failure goes back to the same conversation, the second passes."""
         def answer(msg, cid):
@@ -649,6 +670,399 @@ class EngineTests(unittest.TestCase):
         self.assertIn("x = 9", (Path(out["result_path"]).parent / "proposed/changes.txt").read_text("utf-8"))
 
 
+class AccountTests(TaskCase):
+    """Tasks that leave the account open."""
+
+    ALL = {"app": "app", "default": "web:Default", "p1": "web:Profile 1", "p3": "web:Profile 3"}
+
+    def setUp(self):
+        super().setUp()
+        for target, name, value in ((accounts, "surfaces", lambda: list(self.ALL.values())), (gemini, "owns_profile", lambda *a: True), (gemini, "browser_path", lambda: Path("chrome.exe"))):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def plans(self, **plans):
+        """app="Pro", default="Ultra", … as if a scan had found them, each signed in as <name>@x.com."""
+        for name, plan in plans.items():
+            accounts.remember(self.store, self.ALL[name], ready=True, problem="", plan=plan, task_mode=True, account=_account(name), enrolled=_account(name), scanned=1.0)
+            self.store.kv_set(f"hwnd:{self.ALL[name]}", "7")
+        self.store.kv_set("account-scanned", "1")
+
+    def choices(self, mode="task"):
+        return list(accounts.view(self.store).choices(mode))
+
+    def add(self, **kw):
+        out = api.dispatch(self.store, dir=str(self.project()), brief={**BRIEF, "goal": f"{self.id()} {time.time_ns()}"}, worker=lambda t: None, **kw)
+        self.store.take_lease(out["task_id"], "w")
+        return out["task_id"]
+
+    def claim(self, task_id):
+        """Ask for a slot once. Returns the account, or what the task waits for."""
+        why = self.store.claim_slot(task_id, "w", 2, lambda kv: accounts.View(kv, accounts.surfaces()))
+        return why or self.store.get(task_id)["surface"]
+
+    def test_best_plan_first_then_the_least_busy(self):
+        self.plans(app="Pro", default="Ultra", p1="Free", p3="Ultra")
+        self.assertEqual([self.claim(self.add()) for _ in range(7)],
+                         ["web:Default", "web:Profile 3", "web:Default", "web:Profile 3", "app", "app", "web:Profile 1"])
+
+    def test_accounts_that_do_not_count(self):
+        self.plans(app="Ultra", default="Ultra", p1="Pro", p3="Pro")
+        accounts.remember(self.store, "web:Default", **_signed_in("app"))
+        accounts.remember(self.store, "web:Profile 1", task_mode=False)
+        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
+        self.assertEqual(self.choices("chat"), ["app", "web:Profile 1", "web:Profile 3"])
+        accounts.switch(self.store, "web:Profile 3", False)
+        accounts.remember(self.store, "app", ready=False, problem="没登录")
+        self.assertEqual(self.choices(), ["web:Default"])
+        with mock.patch.object(accounts, "RETRY_AFTER", -1):
+            self.assertIn("app", self.choices())
+        states = {a["surface"]: a["state"] for a in accounts.listing(self.store)}
+        self.assertEqual((states["app"], states["web:Default"], states["web:Profile 3"]), ("没登录", "可用", "已停用"))
+
+    def test_one_google_account_in_two_windows_has_one_limit(self):
+        self.plans(app="Ultra", default="Ultra", p3="Pro")
+        accounts.remember(self.store, "web:Default", **_signed_in("app"))
+        self.assertEqual([self.claim(self.add(surface="web:Default")) for _ in range(2)], ["web:Default"] * 2)
+        self.assertEqual(self.claim(self.add()), "web:Profile 3")
+        self.assertIn("已有 2 个任务", self.claim(self.add(surface="app")))
+
+    def test_nobody_is_held_up_or_overtaken(self):
+        self.plans(app="Ultra", p1="Pro")
+        accounts.remember(self.store, "web:Profile 1", task_mode=False)
+        running = [self.add() for _ in range(2)]
+        self.assertEqual([self.claim(t) for t in running], ["app"] * 2)
+        waiting = self.add()
+        self.assertIn("已有 2 个任务", self.claim(waiting))
+        self.assertEqual(self.claim(self.add(mode="chat")), "web:Profile 1")  # could not have served the one before it
+        late = self.add(surface="app")
+        self.store.update(running[0], state="done")
+        self.assertIn("前面还有 1 个任务", self.claim(late))
+        self.assertEqual(self.claim(self.add(mode="chat")), "前面还有 2 个任务")  # both could start, and want the same accounts
+        self.assertEqual(self.claim(waiting), "app")
+
+    def test_a_late_task_does_not_push_out_an_earlier_one(self):
+        self.plans(app="Pro", default="Pro")
+        self.claim(self.add(surface="app"))
+        first, second, third = self.add(), self.add(surface="app"), self.add()
+        self.assertIn("前面还有", self.claim(third))
+        self.assertIn("前面还有", self.claim(second))
+        self.assertEqual([self.claim(t) for t in (first, second, third)], ["web:Default", "app", "web:Default"])
+
+    def test_switched_off_accounts_are_never_used(self):
+        self.plans(app="Ultra")
+        task = self.add()
+        accounts.switch(self.store, "app", False)  # after the dispatch, before its turn
+        self.assertEqual(self.claim(task), store.NO_ACCOUNT)
+        with self.assertRaises(GdockError) as cm:
+            self.add()
+        self.assertIn("app 已停用", str(cm.exception))
+        self.store.kv_set("account-scanned", "")  # a first scan that is not finished yet
+        with self.assertRaises(GdockError):
+            self.add()
+        accounts.switch(self.store, "app", True)
+        accounts.switch(self.store, "web:Profile 3", False)
+        with mock.patch.object(gemini, "app_path", lambda: None), self.assertRaises(GdockError):
+            self.add()  # plain "web" may well be Profile 3
+
+    def test_switched_off_after_a_crash(self):
+        self.plans(app="Pro", default="Ultra")
+        task = self.add()
+        self.assertEqual(self.claim(task), "web:Default")
+        accounts.switch(self.store, "web:Default", False)
+        for sending, want in ((0, "app"), (1, "web:Default")):  # with the click recorded it has to look there first
+            self.store.update(task, surface="web:Default", state="running", sending=sending, heartbeat=time.time() - LEASE_SECONDS - 1)
+            self.assertEqual(self.store.revive(task, 5), "start")
+            self.store.take_lease(task, "w")
+            self.assertEqual(self.claim(task), want)
+
+    def test_switched_off_while_queued_from_before_the_scan(self):
+        task, named = self.add(), self.add(surface="app")
+        self.assertEqual(self.store.get(task)["surface"], "app")
+        self.plans(app="Ultra", default="Free")
+        accounts.switch(self.store, "app", False)
+        self.assertEqual((self.claim(task), self.claim(named)), ("web:Default", "app"))
+
+    def test_before_a_scan_notes_from_check_do_not_count(self):
+        for name in ("app", "default"):
+            accounts.remember(self.store, self.ALL[name], ready=True, account=_account("app"))
+        self.assertEqual([self.claim(self.add(surface="web:Default")) for _ in range(2)], ["web:Default"] * 2)
+        self.assertEqual(self.claim(self.add()), "app")
+
+    def test_switched_off_at_the_last_moment(self):
+        self.plans(app="Pro", default="Ultra")
+        for step in ("while it waits", "while it types"):
+            accounts.switch(self.store, "web:Default", True)
+            off, good = self.page("default"), self.page("app")
+            if step == "while it types":
+                off.on_fill = lambda p: accounts.switch(self.store, "web:Default", False)
+            else:
+                off.draft = "还没发出的话"
+
+                def later():
+                    accounts.switch(self.store, "web:Default", False)
+                    off.draft = ""
+                threading.Timer(0.5, later).start()
+            out, _ = self.run_auto({"app": good, "web:Default": off})
+            self.assertEqual((out["state"], out["surface"], off.sent, off.draft, len(good.sent)), ("done", "app", [], "", 1), step)
+
+    def test_switched_off_counts_when_the_browser_cannot_be_read(self):
+        self.plans(app="Pro", default="Ultra")
+        accounts.switch(self.store, "web:Default", False)
+        with mock.patch.object(accounts, "surfaces", lambda: ["app"]):
+            self.assertTrue(accounts.view(self.store).barred("web:Default"))
+
+    def test_only_its_own_draft_is_cleared(self):
+        page = self.page("app")
+        with gemini.Driver("app", self.store, page.bridge).session() as ui:
+            for draft, left in (("[GDOCK task=other round=1] x", "[GDOCK task=other round=1] x"), ("[GDOCK task=mine round=1] x", "")):
+                page.draft = draft
+                ui.drop_draft(ui.read(), "mine", 1)
+                self.assertEqual(page.draft, left)
+
+    def test_switched_off_while_it_was_unclear_whether_it_was_sent(self):
+        self.plans(app="Pro", default="Ultra")
+        off, good = self.page("default"), self.page("app")
+        task = self.add(files=["a.py"])
+        self.claim(task)
+        off.draft = (Path(self.store.get(task)["task_dir"]) / "round-1.prompt.md").read_text("utf-8")
+        self.store.update(task, sending=1, owner="", heartbeat=0)
+        accounts.switch(self.store, "web:Default", False)
+        driver = gemini.Driver("web:Default", self.store)
+        driver._factory = lambda: _BridgeBySurface(driver, {"app": good, "web:Default": off})
+        self.assertEqual(engine.Worker(self.store, task, driver, pace=0.01).run(), "done")
+        self.assertEqual((off.sent, off.draft, len(good.sent)), ([], "", 1))
+
+    def test_asking_again_finds_the_running_task(self):
+        self.plans(app="Ultra")
+        root = self.project()
+        first = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=lambda t: None)
+        accounts.remember(self.store, "app", ready=False, problem="confirm")
+        again = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=lambda t: None)
+        self.assertEqual((again["task_id"], again["duplicate"]), (first["task_id"], True))
+
+    def test_without_a_scan_nothing_changes(self):
+        accounts.remember(self.store, "web:Profile 3", ready=True, plan="Ultra", task_mode=True, account="x")  # someone only ran `check`
+        self.assertEqual(api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, worker=lambda t: None)["surface"], "app")
+        self.plans(app="Pro")
+        self.assertEqual(self.choices(), ["app"])
+        self.assertIn("web:Profile 3", accounts.view(self.store).unscanned())
+
+    def run_auto(self, pages, **kw):
+        """`pages`: the fake page behind every account."""
+        def worker(task):
+            driver = gemini.Driver(task["surface"], self.store)
+            driver._factory = lambda: _BridgeBySurface(driver, pages)
+            threading.Thread(target=engine.Worker(self.store, task["task_id"], driver, pace=0.01).run, daemon=True).start()
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, files=["a.py"], worker=worker, **kw)
+        return api.wait(self.store, out["task_id"], 40), worker
+
+    @staticmethod
+    def page(name):
+        return FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", account=f"{name}@x.com")
+
+    def test_moves_on_before_the_first_message_only(self):
+        self.plans(app="Pro", default="Ultra")
+        good, bad = self.page("app"), self.page("default")
+        bad.dialog = "Let's get started"
+        out, worker = self.run_auto({"app": good, "web:Default": bad})
+        self.assertEqual((out["state"], out["surface"], len(good.sent), bad.sent), ("done", "app", 1, []))
+        self.assertIn("Let's get started", out["skipped_accounts"]["web:Default"])
+        self.assertEqual(self.choices(), ["app"])
+        good.dialog, bad.dialog = "confirm", ""  # from now on the task belongs to this account
+        api.followup(self.store, out["task_id"], "再来", worker=worker)
+        self.assertEqual(_until_human(self.store, out["task_id"])["state"], "needs_human")
+        self.assertEqual(bad.sent, [])
+        good.dialog = ""
+        self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+
+    def test_another_person_signed_in_since_the_scan(self):
+        self.plans(app="Pro", default="Ultra")
+        accounts.remember(self.store, "web:Default", **_signed_in("before"))
+        mine, other = self.page("app"), self.page("default")
+        with _short_waits():
+            out, _ = self.run_auto({"app": mine, "web:Default": other})
+        self.assertEqual((out["state"], out["surface"], other.sent), ("done", "app", []))
+        self.assertEqual((self.choices(), accounts.view(self.store).unscanned()), (["app"], ["web:Default", "web:Profile 1", "web:Profile 3"]))
+
+    def test_the_only_account_changed_hands(self):
+        self.plans(default="Ultra")
+        accounts.remember(self.store, "web:Default", **_signed_in("before"))
+        page = self.page("default")
+        with _short_waits(), mock.patch.object(engine, "HUMAN_WAIT", 0.2):
+            out, _ = self.run_auto({"web:Default": page})
+        self.assertEqual((out["state"], out["error"], page.sent), ("failed", "no_account", []))
+
+    def test_every_account_that_blocks_asks_again(self):
+        """Blocked on one account, moved on, blocked on the next: the caller has to hear about the second one too."""
+        self.plans(app="Pro", default="Ultra")
+        first, second = self.page("default"), self.page("app")
+        first.lose_clicks, first.on_fill, second.dialog = 1, lambda p: setattr(p, "dialog", "one"), "two"
+        with _short_waits():
+            out, _ = self.run_auto({"web:Default": first, "app": second})
+            self.assertEqual(out["state"], "needs_human")
+            self.store.update(out["task_id"], sending=0)  # as if it was found not to be sent
+            end = time.time() + 10
+            while "two" not in self.store.get(out["task_id"])["message"] and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual(_until_human(self.store, out["task_id"])["surface"], "app")
+            second.dialog = ""
+            self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+
+    def test_second_window_of_the_same_account_steps_in(self):
+        self.plans(app="Ultra", default="Ultra")
+        accounts.remember(self.store, "web:Default", **_signed_in("app"))
+        broken, page = self.page("app"), self.page("app")
+        broken.down = 999
+        with mock.patch.object(gemini.time, "sleep", lambda s: None):
+            out, _ = self.run_auto({"app": broken, "web:Default": page})
+        self.assertEqual((out["state"], out["surface"], len(page.sent)), ("done", "web:Default", 1))
+
+    def test_task_mode_that_showed_up_later(self):
+        self.plans(app="Ultra")
+        accounts.remember(self.store, "app", task_mode=False)
+        self.run_auto({"app": self.page("app")}, surface="app")
+        self.assertEqual(self.choices(), ["app"])
+
+    def test_blocked_while_sending_keeps_the_task_but_not_the_next_ones(self):
+        """Seen on a real account: the first Task message brought up a consent dialog instead of being sent."""
+        self.plans(app="Pro", default="Ultra")
+        page = self.page("default")
+        page.lose_clicks, page.on_fill = 1, lambda p: setattr(p, "dialog", "Hand off tasks to Gemini")
+        with _short_waits():
+            out, _ = self.run_auto({"web:Default": page, "app": None})
+            self.assertEqual((out["state"], out["surface"], page.sent), ("needs_human", "web:Default", []))
+            self.assertEqual(self.choices(), ["app"])
+            page.dialog = ""
+            out = _until_final(self.store, out["task_id"])
+        self.assertEqual((out["state"], len(page.sent)), ("done", 1))
+        self.assertEqual(self.choices(), ["app", "web:Default"])
+
+    def test_a_named_account_waits_and_is_reported_too(self):
+        self.plans(app="Ultra", p3="Pro")
+        page = self.page("app")
+        page.dialog = "confirm"
+        out, _ = self.run_auto({"app": page}, surface="app")
+        self.assertEqual((out["state"], out["surface"], self.choices()), ("needs_human", "app", ["web:Profile 3"]))
+        page.dialog = ""
+        self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
+
+    def test_a_short_window_failure_does_not_condemn_the_account(self):
+        self.plans(app="Ultra", p3="Pro")
+        page = self.page("app")
+        with mock.patch.object(gemini.Ui, "open_conversation", _failing_first(gemini.Ui.open_conversation, 4)):
+            out, worker = self.run_auto({"app": page})
+            page.current = None
+            api.followup(self.store, out["task_id"], "再来", worker=worker)
+            self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
+
+    def test_lease_lost_right_after_the_claim(self):
+        """The computer slept between taking the slot and pointing the driver at it."""
+        self.plans(app="Pro", default="Ultra")
+        page, real = self.page("default"), self.store.claim_slot
+
+        def claim(task_id, *a):
+            why = real(task_id, *a)
+            self.store.claim_slot = real
+            self.store.update(task_id, heartbeat=time.time() - LEASE_SECONDS - 1)
+            raise LeaseLost(why)
+        self.store.claim_slot = claim
+        out, _ = self.run_auto({"web:Default": page, "app": None})
+        self.assertEqual((out["state"], out["surface"], len(page.sent)), ("done", "web:Default", 1))
+
+    def test_scan_goes_on_where_it_stopped(self):
+        looked = []
+
+        def look(store, surface, enroll, limit):
+            looked.append((surface, limit))
+            accounts.remember(store, surface, ready=True, plan="Free", task_mode=True, account=surface, enrolled=surface, scanned=time.time())
+            return {"ready": True}
+        accounts.switch(self.store, "web:Profile 1", False)
+        self.assertEqual(accounts.scan(self.store, accounts.SCAN_ONE - 1, look), 2)  # no time for a second one
+        self.assertEqual(self.choices(), [])
+        accounts.remember(self.store, "web:Profile 3", ready=True)  # a task passing by is not a look
+        self.assertEqual(accounts.scan(self.store, 1000, look), 0)
+        self.assertEqual(looked, [(s, accounts.SCAN_ONE) for s in ("app", "web:Default", "web:Profile 3")])
+        self.assertEqual(len(self.choices()), 3)
+        self.assertEqual(accounts.scan(self.store, look=look), 0)
+        self.assertEqual((len(looked), looked[-1][1]), (6, float("inf")))
+
+    def test_scan_is_not_complete_while_a_window_is_busy(self):
+        busy = {"ready": False, "busy": True, "problem": ""}
+        self.assertEqual(accounts.scan(self.store, 1000, lambda *a, **kw: busy), 4)
+        self.assertFalse(accounts.view(self.store).managed)
+        self.assertEqual(accounts.scan(self.store, look=lambda *a, **kw: busy), 4)  # tries again, but not forever
+
+    def test_a_look_that_tells_nothing_changes_nothing(self):
+        self.plans(app="Ultra")
+        before = accounts.view(self.store).rows["app"]
+        with mock.patch.object(gemini.Driver, "session", side_effect=gemini.WindowBusy("busy")):
+            self.assertFalse(accounts.inspect(self.store, "app", enroll=True)["ready"])
+        self.assertEqual(accounts.view(self.store).rows["app"], before)
+        seen = {"account": _account("app"), "label": "", "plan": "", "model": "", "task_mode": None, "conversation": "c1"}
+        with mock.patch.object(gemini.Ui, "describe", lambda ui: seen), \
+                mock.patch.object(gemini.Driver, "session", lambda d, **kw: contextlib.nullcontext(gemini.Ui(None, 7, "app"))):
+            accounts.inspect(self.store, "app")
+            self.assertEqual((accounts.view(self.store).rows["app"]["plan"], self.choices()), ("Ultra", ["app"]))
+            seen.update(plan="Free")
+            accounts.inspect(self.store, "app", limit=0)  # out of time, the plan may not have been painted yet
+            self.assertEqual(accounts.view(self.store).rows["app"]["plan"], "Ultra")
+            seen.update(account=_account("else"))
+            accounts.inspect(self.store, "app")  # `check` on a window where someone else signed in
+            self.assertEqual(self.choices(), [])
+            accounts.inspect(self.store, "app", enroll=True)
+            self.assertEqual(self.choices("chat"), ["app"])
+
+    def test_only_an_untouched_window_is_closed(self):
+        page = self.page("default")
+        driver = gemini.Driver("web:Default", self.store, page.bridge)
+        for used, draft, opened, closed in ((True, "", True, False), (False, "hi", True, False), (False, "", False, False), (False, "", True, True)):
+            self.store.kv_set("hwnd:web:Default", "7")
+            page.foreground, page.idle_ms, page.draft, page.closed = used, 0, draft, 0
+            with driver.session() as ui:
+                driver.opened = opened
+                driver.close_window(ui)
+            self.assertEqual((page.closed, self.store.kv_get("hwnd:web:Default")), (int(closed), "" if closed else "7"))
+
+
+def _account(name):
+    return hashlib.sha256(f"{name}@x.com".encode()).hexdigest()[:12]
+
+
+def _signed_in(name):
+    return {"account": _account(name), "enrolled": _account(name)}
+
+
+def _until_human(store, task_id, limit=10):
+    end = time.time() + limit
+    while store.get(task_id)["state"] != "needs_human" and time.time() < end:
+        time.sleep(0.05)
+    return store.get(task_id)
+
+
+def _failing_first(method, times):
+    left = [times]
+
+    def wrapped(*a, **kw):
+        if left[0]:
+            left[0] -= 1
+            raise gemini.WindowUnavailable("not now")
+        return method(*a, **kw)
+    return wrapped
+
+
+class _BridgeBySurface(FakeBridge):
+    def __init__(self, driver, pages):
+        self.driver, self.pages = driver, pages
+
+    @property
+    def page(self):
+        return self.pages[self.driver.surface]
+
+
 def _short_waits():
     real = gemini.Ui.until
     return mock.patch.object(gemini.Ui, "until", lambda s, t, timeout, step=0.15: real(s, t, min(timeout, 0.3), 0.01))
@@ -667,7 +1081,7 @@ def _once_before(method, action):
 def _quick_ready(self):
     page = self.read()
     if page.dialog:
-        raise gemini.NeedsHuman(page.dialog)
+        raise gemini.AccountBlocked(page.dialog)
     return page
 
 

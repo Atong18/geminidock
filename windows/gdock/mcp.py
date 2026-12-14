@@ -14,6 +14,7 @@ from .store import Store
 INSTRUCTIONS = """把一件独立的工作派给用户的 Gemini（桌面端或网页端的任务模式）在后台完成。
 Gemini 看不到你和用户的对话，也看不到这台电脑，所以 background / goal / scope / acceptance 要写到不看上下文也能开工；用 files 附上它必须看的文件（它也可以自己索要）。
 流程：dispatch 立即返回 task_id，然后反复调用 wait 直到 state 不是 queued/running。结束后先检查 result 和 git diff，再决定是否用 followup 让同一个 Gemini 对话返工。
+账号默认自动分配：优先用套餐高、空闲的账号。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
 state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。"""
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -36,7 +37,7 @@ TOOLS = [
         "files": {**_LIST, "description": "随任务附上的文件，相对路径或通配，如 src/parser.py、tests/**/*.py"},
         "allow": {**_LIST, "description": "只允许写入这些路径或通配；不填则项目内都可以"},
         "checks": {**_LIST, "description": "写入改动后在项目目录运行的验收命令，如 python -m pytest -q tests/test_parser.py"},
-        "surface": {**_STR, "description": "auto（默认）、app（桌面端）、web（网页端）、web:<浏览器用户目录>（指定账号，如 web:Profile 2）"},
+        "surface": {**_STR, "description": "auto（默认，自动选套餐最高的空闲账号）、app（桌面端）、web（网页端）、web:<浏览器用户目录>（指定账号，如 web:Profile 2）"},
         "mode": {"type": "string", "enum": ["task", "chat"], "description": "task 为任务模式（默认，思考更久）；chat 为普通对话，适合小活"},
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
         "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间"},
@@ -49,6 +50,10 @@ TOOLS = [
     _tool("status", "查看一个任务的进度，或最近 10 个任务。", {"task_id": _STR}),
     _tool("cancel", "取消任务并停止 Gemini 生成。已经写入的改动会保留，可用 revert 撤销。", {"task_id": _STR}, ("task_id",)),
     _tool("revert", "把任务改过的文件恢复到任务开始前的内容。", {"task_id": _STR}, ("task_id",)),
+    _tool("accounts", "列出可以接任务的 Gemini 账号：套餐、当前模型、是否可用、正在跑几个任务，可用的在前，再按套餐从高到低。首次调用或 rescan=true 时会逐个打开浏览器用户识别，每次最多 45 秒，返回里有 remaining 就再用 rescan=true 调用一次，left_open 是没关掉的窗口。", {
+        "rescan": {"type": "boolean", "description": "重新识别所有账号；新登录了账号或换了套餐后使用"},
+        "enable": {**_LIST, "description": "恢复参与自动分配，如 web:Profile 3"},
+        "disable": {**_LIST, "description": "不再参与自动分配"}}),
     _tool("check", "检查 Gemini 窗口、登录状态和任务模式是否可用，不发送消息。", {"surface": _STR}),
 ]
 
@@ -91,6 +96,8 @@ def call_tool(store: Store, name: str, a: dict) -> dict:
         return api.cancel(store, a["task_id"])
     if name == "revert":
         return api.revert(store, a["task_id"])
+    if name == "accounts":
+        return api.list_accounts(store, bool(a.get("rescan")), a.get("enable"), a.get("disable"))
     if name == "check":
         return api.check(store, str(a.get("surface") or "auto"))
     raise GdockError(f"没有这个工具：{name}")

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from .bridge import Bridge, BridgeDead, BridgeError
-from .errors import BadRequest, GdockError, NeedsHuman, SendUncertain, UnsupportedLayout, UserBusy, WindowUnavailable
+from .errors import AccountBlocked, BadRequest, GdockError, NeedsHuman, NoTaskMode, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from .page import Page, read_page
 from .protocol import marker
 from .store import STATE_DIR, Store
@@ -26,6 +26,7 @@ HOME_URL = "https://gemini.google.com/app"
 USER_IDLE_MS = 60_000
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 BREAKAWAY = 0x01000000
+PROFILE = re.compile(r"[\w .-]{1,40}")
 LOOK_BACK = 12  # conversations searched for a message that may already have been sent
 
 
@@ -50,11 +51,22 @@ def browser_path() -> Path | None:
     return next((p for p in options if p.exists()), None)
 
 
+def browser_profiles() -> list[str]:
+    """Profile folders of Chrome or Edge. Empty for a browser we do not know."""
+    path = browser_path()
+    home = {"chrome": r"Google\Chrome", "msedge": r"Microsoft\Edge"}.get(path.stem.lower()) if path else None
+    try:
+        state = json.loads((Path(os.environ["LOCALAPPDATA"]) / home / "User Data" / "Local State").read_text("utf-8")) if home else {}
+        return sorted((p for p in state["profile"]["info_cache"] if PROFILE.fullmatch(p)), key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", p)])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def check_surface(name: str) -> str:
     """'app', 'web' or 'web:<browser profile folder>', e.g. 'web:Profile 2'."""
     if name == "auto":
         return "app" if app_path() else "web"
-    if name in ("app", "web") or re.fullmatch(r"web:[\w .-]{1,40}", name):
+    if name in ("app", "web") or (name.startswith("web:") and PROFILE.fullmatch(name[4:])):
         return name
     raise BadRequest(f"surface 只能是 auto、app、web 或 web:<浏览器用户目录>，收到 {name!r}")
 
@@ -109,6 +121,8 @@ class Driver:
         self.store = store
         self._factory = bridge_factory
         self._bridge: Bridge | None = None
+        self.opened = False  # did the current session open the window
+        self.deadline = float("inf")  # monotonic time after which nothing is waited for any more
 
     @property
     def bridge(self) -> Bridge:
@@ -124,11 +138,12 @@ class Driver:
     @contextlib.contextmanager
     def session(self, lock_timeout: float = 600.0):
         lock = FileLock(STATE_DIR / "locks" / (re.sub(r"\W+", "_", self.surface) + ".lock"))
-        if not lock.acquire(lock_timeout):
-            raise WindowUnavailable(f"等了 {lock_timeout:.0f} 秒仍没轮到操作 {self.surface} 窗口")
+        if not lock.acquire(min(lock_timeout, self.deadline - time.monotonic())):
+            raise WindowBusy(f"等了 {lock_timeout:.0f} 秒仍没轮到操作 {self.surface} 窗口")
+        self.opened = False
         try:
             self._unpark()  # only does something if an earlier run was killed
-            ui = Ui(self.bridge, self._find_window() or self._launch(), self.surface)
+            ui = Ui(self.bridge, self._find_window() or self._launch(), self.surface, self.deadline)
             self._park(ui.hwnd)
             yield ui
         except BridgeError:
@@ -191,14 +206,16 @@ class Driver:
     def _launch(self) -> int:
         """Open the window. One launch at a time, so two accounts never take the same new window for theirs."""
         lock = FileLock(STATE_DIR / "locks" / "launch.lock")
-        if not lock.acquire(120):
-            raise WindowUnavailable("等了 120 秒仍没轮到打开窗口")
+        if not lock.acquire(min(120, self.deadline - time.monotonic())):
+            raise WindowBusy("等了 120 秒仍没轮到打开窗口")
         try:
             return self._find_window() or self._open_window()
         finally:
             lock.release()
 
     def _open_window(self) -> int:
+        if self.deadline - time.monotonic() < 15:  # it would appear after we stopped looking, and stay
+            raise WindowBusy(f"剩余时间不够打开 {self.surface} 窗口")
         before = {w["hwnd"] for w in self._windows()}
         if self.surface == "app":
             path = app_path()
@@ -211,7 +228,7 @@ class Driver:
             if profile:
                 args.insert(1, f"--profile-directory={profile}")
             spawn_detached(args)
-        end = time.monotonic() + 40
+        end = min(time.monotonic() + 40, self.deadline)
         while time.monotonic() < end:
             time.sleep(0.4)
             if self.surface == "app":
@@ -221,16 +238,25 @@ class Driver:
             if hwnd:
                 if self.surface != "app":
                     self.store.claim_window(self.surface, hwnd)
+                    self.opened = True
                 time.sleep(0.6)
                 self.bridge.call("yield_focus", hwnd=hwnd)
                 return hwnd
         raise WindowUnavailable(f"{self.surface} 窗口 40 秒内没有打开")
 
+    def close_window(self, ui: "Ui") -> bool:
+        """Close the browser window this session opened, unless the person started using it. Returns whether it is gone."""
+        if not self.opened or self._find_window() != ui.hwnd or ui.in_use() or ui.read().draft:
+            return False
+        self.store.kv_set(f"hwnd:{self.surface}", "")  # first, so that nobody picks up a window that is about to go
+        return bool(self.bridge.call("close", hwnd=ui.hwnd).get("closed"))
+
 
 class Ui:
     """One locked session on one window."""
 
-    def __init__(self, bridge: Bridge, hwnd: int, surface: str):
+    def __init__(self, bridge: Bridge, hwnd: int, surface: str, deadline: float = float("inf")):
+        self.deadline = deadline
         self.bridge = bridge
         self.hwnd = hwnd
         self.surface = surface
@@ -238,7 +264,7 @@ class Ui:
     def read(self) -> Page:
         for attempt in range(8):
             try:
-                return read_page(self.bridge.call("snapshot", hwnd=self.hwnd)["items"])
+                return read_page(self.bridge.call("snapshot", timeout=min(30.0, max(3.0, self.deadline - time.monotonic())), hwnd=self.hwnd)["items"])
             except BridgeDead:
                 raise
             except BridgeError:
@@ -248,7 +274,7 @@ class Ui:
         raise AssertionError
 
     def until(self, test: Callable[[Page], object], timeout: float, step: float = 0.15) -> Page | None:
-        end = time.monotonic() + timeout
+        end = min(time.monotonic() + timeout, self.deadline)
         while True:
             page = self.read()
             if test(page):
@@ -264,7 +290,11 @@ class Ui:
     def ready(self) -> Page:
         """Wait for a loaded, signed-in page without a blocking dialog."""
         # A narrow browser window hides the account button inside a conversation, so turns also count as loaded.
-        page = self.until(lambda p: p.dialog or p.signed_out or p.unsupported or (p.editor is not None and (p.account or p.turns or p.foreign_turn_last)), 45)
+        loaded = lambda p: p.dialog or p.signed_out or p.unsupported or (p.editor is not None and (p.account or p.turns or p.foreign_turn_last))  # noqa: E731
+        page = self.until(lambda p: loaded(p) or (p.editor is None and p.covered_by is not None), 45)
+        if page and not loaded(page):
+            self._close_sidebar(page)
+            page = self.until(loaded, 15)
         if page is None:
             page = self.read()
             if page.editor is None:
@@ -272,10 +302,28 @@ class Ui:
         if page.unsupported and page.editor is None:
             raise UnsupportedLayout(f"{self.surface} 的账号（{page.account_label or '未知'}）用的是 Gemini 实验性新界面，它的输入框不支持后台填写。请换桌面端（surface=app）或另一个账号")
         if page.signed_out:
-            raise NeedsHuman(f"{self.surface} 里的 Gemini 还没登录，请登录后会自动继续")
+            raise AccountBlocked(f"{self.surface} 里的 Gemini 还没登录，请登录后会自动继续")
         if page.dialog:
-            raise NeedsHuman(f"Gemini 弹出了需要你确认的窗口：{page.dialog}")
+            raise AccountBlocked(f"Gemini 弹出了需要你确认的窗口：{page.dialog[:120]}")
         return page
+
+    def describe(self) -> dict:
+        """Account, plan, model and whether there is a Task mode. The plan is only shown in the sidebar."""
+        self.ready()
+        # A fresh page shows the account first; the mode switch, the menu and the model follow within about ten seconds.
+        page = self.until(lambda p: p.model and (p.task_button is not None or p.conv_id) and (p.plan or p.sidebar_button is not None) or p.dialog, 15) or self.read()
+        if page.dialog:  # introductions pop up some seconds after the page
+            self.ready()
+        task_mode = True if page.task_button is not None else None if page.conv_id else False  # a conversation does not show the switch
+        seen = {"model": page.model, "task_mode": task_mode, "conversation": page.conv_id}
+        if not page.plan and not self.in_use():
+            page = self._open_sidebar(page, lambda p: p.plan) or page
+        # The plan is painted a moment after the rest of the line, so "Free" and "Paid" need a second look.
+        page = self.until(lambda p: p.plan not in ("", "Free", "Paid"), 3) or self.read()
+        if page.dialog:
+            self.ready()
+        self._close_sidebar(page)
+        return {**seen, "account": page.account, "label": page.account_label, "plan": page.plan}
 
     def _may_navigate(self, page: Page) -> None:
         if self.in_use():
@@ -286,6 +334,9 @@ class Ui:
     def start_conversation(self, mode: str) -> Page:
         page = self.ready()
         self._may_navigate(page)
+        if mode == "task" and not page.conv_id:  # a fresh page shows the mode switch some seconds after the input box
+            page = self.until(lambda p: p.task_button is not None, 10) or self.read()
+            self._may_navigate(page)
         if page.conv_id or page.task_button is None:
             if page.new_chat is None:
                 page = self._open_sidebar(page, lambda p: p.new_chat is not None)
@@ -301,7 +352,7 @@ class Ui:
             if button is None:
                 if mode == "chat":
                     return page
-                raise NeedsHuman("这个账号的页面上没有「任务 / Task」模式，可改用 mode=chat")
+                raise NoTaskMode("这个账号的页面上没有「任务 / Task」模式，可改用 mode=chat")
             self.bridge.call("toggle", i=button)
             page = self.until(lambda p: p.mode == mode, 8)
             if page is None:
@@ -309,14 +360,25 @@ class Ui:
         return page
 
     def _open_sidebar(self, page: Page, test: Callable[[Page], object]) -> Page | None:
-        if page.sidebar_button is not None:
-            try:
-                self.bridge.call("expand", i=page.sidebar_button)
-            except BridgeError:
-                page = self.read()
-                if page.sidebar_button is not None:
-                    self.bridge.call("invoke", i=page.sidebar_button)
-        return self.until(test, 10)
+        for _ in range(5):  # a page that is still loading shows the button late, or ignores the click
+            if page.sidebar_button is not None and page.covered_by is None:
+                try:
+                    self.bridge.call("expand", i=page.sidebar_button)
+                except BridgeError:
+                    page = self.read()
+                    if page.sidebar_button is not None:
+                        self.bridge.call("invoke", i=page.sidebar_button)
+            hit = self.until(test, 3)
+            if hit:
+                return hit
+            if time.monotonic() >= self.deadline:
+                break
+            page = self.read()
+        return None
+
+    def _close_sidebar(self, page: Page) -> None:
+        if page.covered_by is not None:
+            self.bridge.call("collapse", i=page.covered_by)
 
     def check_account(self, page: Page, account: str) -> None:
         if account and page.account and page.account != account:
@@ -345,7 +407,7 @@ class Ui:
     def send(self, text: str, task_id: str, round_no: int, conv_id: str = "", account: str = "", committing: Callable[[], None] = lambda: None) -> str:
         """Fill the box, press send, and confirm our own message shows up. Returns the conversation id.
 
-        `conv_id` is the conversation it must go to ('' for a new one). `committing` runs right before the click.
+        `conv_id` is the conversation it must go to ('' for a new one). `committing` runs right before the click and may still stop it.
         """
         def check(p: Page) -> None:
             self._may_navigate(p)
@@ -362,11 +424,10 @@ class Ui:
             check(page)
             if page.send is None or _squash(page.draft) != _squash(text):
                 raise WindowUnavailable(f"任务书没能完整填进输入框（{len(text)} 字符）")
+            committing()
         except GdockError:
-            if page.editor is not None and page.draft.startswith("[GDOCK "):
-                self.bridge.call("set_value", i=page.editor, text="")
+            self.drop_draft(page, task_id, round_no)
             raise
-        committing()
         try:
             self.bridge.call("invoke", i=page.send)
             if self.until(lambda p: p.turn(task_id, round_no), 25) is None:
@@ -378,6 +439,11 @@ class Ui:
         if page is None:
             raise SendUncertain("消息已出现，但对话还没有拿到 ID")
         return page.conv_id
+
+    def drop_draft(self, page: Page, task_id: str, round_no: int) -> None:
+        """Empty the input box if it holds this very message. Another task may need its own to recover from a crash."""
+        if page.editor is not None and page.draft.startswith(marker(task_id, round_no)):
+            self.bridge.call("set_value", i=page.editor, text="")
 
     def find_round(self, task_id: str, round_no: int, conv_id: str, account: str = "", search: bool = True) -> str | None:
         """Look for a message that may already have been sent.

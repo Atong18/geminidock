@@ -13,6 +13,7 @@ git clone -b windows https://github.com/Atong18/geminidock.git
 cd geminidock\windows
 .\build.ps1                         # 用系统自带的 C# 编译器生成 bin\uia-bridge.exe
 .\geminidock.cmd check              # 检查窗口、登录和任务模式，不发送消息
+.\geminidock.cmd accounts           # 可选：识别浏览器里的账号，之后自动分配
 .\geminidock.cmd setup antigravity  # 或 claude-code / codex / cursor / claude-desktop
 ```
 
@@ -26,6 +27,7 @@ cd geminidock\windows
 
 - **派活**：用 geminidock 让 Gemini 给 `src/parser.py` 补单元测试，跑通后告诉我。
 - **限定范围和验收**：用 geminidock 让 Gemini 修复 `src/auth.py` 的超时问题，只允许改 `src/` 和 `tests/`，验收跑 `python -m pytest -q tests/test_auth.py`。
+- **几件一起派**：用 geminidock 把这三个模块的测试分别派给 Gemini，同时跑。
 - **指定账号**：用 geminidock 的 `web:Profile 3` 账号，让 Gemini 补全 `docs/api.md` 的接口说明。
 - **返工**：用 geminidock 在刚才那个任务里追问，再补上空输入和非法字符的测试。
 - **撤销**：用 geminidock 撤销刚才那个任务的改动。
@@ -34,27 +36,46 @@ cd geminidock\windows
 
 ## 多账号
 
-用哪个账号由派活时的 `surface` 决定：
+**浏览器里登录了就能用，自动分配，套餐高的优先。** 第一次要运行一条命令，让它认识这些账号：
+
+```powershell
+.\geminidock.cmd accounts
+```
+
+它会逐个打开 Chrome 的每个用户，读出套餐、当前模型和能不能用，看完就关掉自己打开的窗口，不发送消息；你正在用的、写了草稿的或没能关掉的会留着，并告诉你是哪些。每个账号约 10 秒，期间窗口会闪一下。结果类似这样，可用的在前，再按套餐从高到低：
+
+```text
+app               Ultra   ab***@gmail.com  模型 Carbon  可用
+web:Profile 3     Pro     cd***@gmail.com  模型 Gemini Neon  可用
+web:Default       Free    ef***@gmail.com  模型 Auto  可用
+```
+
+**分配规则**（没有点名账号的任务）：
+
+1. 按 Ultra → Pro → Plus → 免费版的顺序选，同档选最空闲的。
+2. 每个账号默认同时跑 2 个任务，同一个账号开了几个窗口也只算一份（只写 `web` 时不知道是谁，除外）。高档账号满了，新任务才用下一档；都满了就按先后排队。
+3. 选中的账号没登录、弹出确认窗口或打不开，而且消息还没发出，就换下一个，并在结果的 `skipped_accounts` 里说明。卡住的账号先不接新任务；停在它上面等你处理的任务恢复后，它也跟着恢复，否则一小时后再试，或重新扫描立即恢复。
+4. 任务开始后一直留在原账号，追问也一样。遇到额度限制会报失败，**不会为了绕过限额自动换号**。
+5. 发送前会核对登录的还是不是扫描时的账号。换了账号就先不用它，重新扫描后才会参与分配。所有账号都用不了时会拒绝派活并说明原因，不会改用已停用的账号。
+
+**添加账号**：在 Chrome 右上角头像里新建一个用户，登录 `gemini.google.com`，再运行 `.\geminidock.cmd accounts --rescan`，没扫描过的账号不会参与分配。换了套餐也这样刷新。这些也可以直接对主 Agent 说，例如「重新扫描 Gemini 账号」。
+
+**不想让某个账号参与**：`.\geminidock.cmd accounts --disable "web:Profile 9"`，恢复用 `--enable`。已经排队但还没发出的任务也会避开它。停用的是这个入口：同一个 Google 账号在桌面端和几个浏览器用户里都登录了，要分别停用。工作账号或家人的账号建议停用，否则项目文件可能会发到那里。
+
+**点名账号**：派活时说「用 `web:Profile 3`」，或说「用桌面端」。对应的 `surface` 取值：
 
 | `surface` | 用哪个账号 |
 | :--- | :--- |
-| `auto`（默认） | 装了桌面端就用桌面端，没装才用网页端 |
+| `auto`（默认） | 自动分配。没运行过 `accounts` 时，装了桌面端就用桌面端，否则用网页端 |
 | `app` | 桌面端当前登录的账号，一次只有一个 |
 | `web` | 浏览器最近使用的用户 |
 | `web:Profile 3` | 指定的浏览器用户；默认用户写 `web:Default` |
 
-**添加一个网页账号**：
+其他要知道的：
 
-1. 在 Chrome 里为这个 Google 账号新建一个用户（右上角头像 → 添加），在它的窗口里登录 `gemini.google.com`。
-2. 在同一个窗口打开 `chrome://version`，看「个人资料路径」的最后一段，例如 `Profile 3`。
-3. 运行 `.\geminidock.cmd check --surface "web:Profile 3"`，`ready` 为 `true` 就能用。
-4. 派活时说「用 `web:Profile 3` 账号」。
-
-**要知道的几点**：
-
-- **不会自动分配账号，也不会自动换号。** 每个任务派发时定下用哪个窗口，追问也留在原账号。遇到额度限制会报失败，由你决定等恢复还是换账号重派。
-- 想让几个账号一起干，直接告诉主 Agent 怎么分，例如「三个模块分别派给 `app`、`web:Profile 1` 和 `web:Profile 3`」。不同账号各有窗口和队列，可以同时跑。
-- 每个窗口默认同时跑 2 个任务；改同一目录的任务依次执行。
+- 模型用的是各账号自己在 Gemini 里选的那个，`accounts` 会列出来。想换模型，在对应窗口里选一次即可。
+- 每个账号**第一次用任务模式**时，Gemini 会弹出说明，要你本人同意。建议先在各账号里手动发一条任务。
+- 桌面端和某个浏览器用户是同一个 Google 账号时，只算一个。
 - 同一个浏览器用户里登录了多个 Google 账号时，只会用其中的默认账号。
 - 装了 Chrome 就用 Chrome，没装才用 Edge。想改用 Edge，设置环境变量 `GEMINIDOCK_BROWSER`。
 
@@ -66,7 +87,8 @@ cd geminidock\windows
 | 提示没有「任务 / Task」模式 | 这个账号没有开通。取消任务，再用 `mode=chat` 重新派 |
 | 提示你正在使用窗口，或输入框里有没发出的内容 | 切到别的窗口，把没发出的内容发出或清空，任务自动继续 |
 | 提示「Gemini 实验性新界面」 | 这个账号的网页不接受后台填写，改用桌面端或别的账号 |
-| 一直「排队中」 | 同一窗口已有 2 个任务，或有任务正在改同一目录，等前面的完成 |
+| 账号列表里显示「页面没有加载出来」 | 在那个 Chrome 用户里手动打开 `gemini.google.com` 看看，能正常对话后再 `accounts --rescan` |
+| 一直「排队中」 | 可用的账号都已有 2 个任务，或有任务正在改同一目录，等前面的完成 |
 | 验收不过，或改动写不进去 | 会自动退回修改，最多 3 轮；仍不合格就标为 `failed`，可以追问继续改，也可以撤销 |
 | 提示额度或频率受限 | 等额度恢复后追问继续，或换个账号重新派 |
 | 提示缺少 `uia-bridge.exe` | 在 `windows` 目录运行 `.\build.ps1` |
@@ -86,7 +108,8 @@ cd geminidock\windows
 | `wait` / `status` | 等待结束；查看一个任务或最近 10 个任务的进度 |
 | `followup` | 任务结束后，在原对话里追问或要求返工 |
 | `cancel` / `revert` | 取消任务；把改过的文件恢复到任务开始前 |
-| `check` | 检查窗口、登录和任务模式，不发送消息 |
+| `accounts` | 列出可用账号的套餐、模型和忙闲；重新扫描、停用或恢复某个账号 |
+| `check` | 检查一个账号的窗口、登录和任务模式，不发送消息 |
 
 不经过主 Agent，直接在 PowerShell 里用也可以：
 
@@ -125,7 +148,7 @@ Gemini 看不到这台电脑。本机程序把任务书和需要的文件放进�
 
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
-| `GEMINIDOCK_PARALLEL` | `2` | 每个窗口同时进行的任务数 |
+| `GEMINIDOCK_PARALLEL` | `2` | 每个账号同时进行的任务数 |
 | `GEMINIDOCK_PROMPT_CHARS` | `100000` | 单条消息的字符上限 |
 | `GEMINIDOCK_BROWSER` | 自动查找 | 浏览器程序路径 |
 | `GEMINIDOCK_STATE_DIR` | `%LOCALAPPDATA%\geminidock` | 任务状态目录 |
@@ -136,6 +159,6 @@ Gemini 看不到这台电脑。本机程序把任务书和需要的文件放进�
 python -m unittest discover -s tests       # 用模拟的 Gemini 窗口，不需要登录
 ```
 
-`uia_bridge.cs` 提供读取窗口、点击、填写等基本操作；`gdock/` 里 `page.py` 识别界面，`gemini.py` 操作窗口，`protocol.py` 定义收发格式，`workspace.py` 读写项目，`engine.py` 监督任务，`store.py` 保存状态。
+`uia_bridge.cs` 提供读取窗口、点击、填写等基本操作；`gdock/` 里 `page.py` 识别界面，`gemini.py` 操作窗口，`accounts.py` 识别和挑选账号，`protocol.py` 定义收发格式，`workspace.py` 读写项目，`engine.py` 监督任务，`store.py` 保存状态。
 
 这是 [GeminiDock](https://github.com/hejingzhouai/geminidock)（macOS）的 Windows 移植，沿用了它的任务目录、`DONE` 约定、会话绑定和自动续跑思路，执行引擎按 Windows 的情况重写。后台操作窗口的做法参考了 [geminidock-win](https://github.com/PAImouxing/geminidock-win)。

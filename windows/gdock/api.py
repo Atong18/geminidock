@@ -11,11 +11,11 @@ import time
 import uuid
 from pathlib import Path
 
-from . import engine, gemini
-from .bridge import BRIDGE_EXE, Bridge
+from . import accounts, engine, gemini
+from .bridge import BRIDGE_EXE
 from .errors import BadRequest, GdockError
 from .protocol import check_brief, first_message, next_message, render_brief
-from .store import ACTIVE, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
+from .store import ACTIVE, AUTO, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
 from .workspace import TASK_ROOT, Workspace
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
@@ -53,7 +53,8 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
     if not timeout_min > 0:
         raise BadRequest("timeout_min 要大于 0")
     warnings = check_brief(brief)
-    surface = gemini.check_surface(surface)
+    asked = surface
+    gemini.check_surface(surface)
     files, allow, checks = _clean(files), _clean(allow), _clean(checks)
     text = render_brief(brief)
     if allow:
@@ -70,6 +71,7 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
     duplicate = next((t for t in store.recent(200, active_only=True) if t["key"] == key), None)
     created = False
     if duplicate is None:
+        surface, spread = _choose(store, surface, mode, warnings)
         ws = Workspace(root, task_dir, allow)
         packed, included, notes = ws.pack(files, PROMPT_BUDGET - len(text) - 12_000)
         if notes:
@@ -82,7 +84,7 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         (task_dir / "round-1.prompt.md").write_text(message, "utf-8")
         now = time.time()
         task, created = store.add(dict(task_id=task_id, key=key, dir=str(root), task_dir=str(task_dir), surface=surface, mode=mode, state="queued",
-                                       created=now, heartbeat=now, options={"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min}))
+                                       created=now, heartbeat=now, options={"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min, "auto": asked == AUTO}))
         duplicate = None if created else task
         if not created:  # another caller dispatched the same brief in this very moment
             shutil.rmtree(task_dir, ignore_errors=True)
@@ -90,12 +92,29 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
     if not created:
         out = ensure_worker(store, duplicate, worker)
         return {**summary(store, out), "duplicate": True, "note": "同样的任务正在进行，没有重复派发。"}
-    store.log(task_id, f"已创建，目标 {surface}")
+    store.log(task_id, "已创建，账号自动分配" if spread else f"已创建，目标 {surface}")
     worker(task)
     out = summary(store, store.get(task_id))
     if warnings:
         out["warnings"] = warnings
     return out
+
+
+def _choose(store: Store, surface: str, mode: str, warnings: list[str]) -> tuple[str, bool]:
+    """Where a new task goes. Second value: the worker picks the account when the task's turn comes."""
+    if surface != AUTO:
+        return surface, False
+    known, fallback = accounts.view(store), gemini.check_surface(AUTO)
+    if not known.managed:
+        if known.barred(fallback):
+            raise GdockError("有账号被停用，但账号还没扫描完。先用 accounts 扫描完，或者用 surface 点名一个账号")
+        return fallback, False
+    if not known.choices(mode):
+        raise GdockError("没有能接这个任务的账号：" + "；".join(f"{s} {known.why_not(s, mode)}" for s in known.names) + "。处理好后用 accounts 重新扫描（rescan），或者用 surface 点名一个账号")
+    new = known.unscanned()
+    if new:
+        warnings.append(f"这些浏览器用户是新加的或换了登录账号：{'、'.join(new)}。用 accounts 重新扫描（rescan）后才会参与自动分配")
+    return AUTO, True
 
 
 def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, timeout_min: float | None = None, worker=start_worker) -> dict:
@@ -165,6 +184,11 @@ def summary(store: Store, task: dict, full: bool = False) -> dict:
     ended = task["finished"] or time.time()
     out = {"task_id": task["task_id"], "state": task["state"], "message": task["message"], "dir": task["dir"], "surface": task["surface"],
            "round": task["round"], "elapsed_sec": round(ended - (task["started"] or task["created"]))}
+    plan = accounts.view(store).rows.get(task["surface"], {}).get("plan")
+    if plan:
+        out["plan"] = plan
+    if task["options"].get("skipped"):
+        out["skipped_accounts"] = task["options"]["skipped"]
     if task["error"]:
         out["error"] = task["error"]
     if task["conv_id"]:
@@ -233,14 +257,35 @@ def check(store: Store, surface: str = "auto") -> dict:
     out = {"surface": surface, "bridge": BRIDGE_EXE.exists(), "app": str(gemini.app_path() or ""), "browser": str(gemini.browser_path() or ""), "state_dir": str(STATE_DIR)}
     if not out["bridge"]:
         return {**out, "ready": False, "problem": "缺少 uia-bridge.exe，先运行 windows\\build.ps1"}
-    driver = gemini.Driver(surface, store, Bridge)
-    try:
-        with driver.session(lock_timeout=30) as ui:
-            page = ui.ready()
-            page = ui.until(lambda p: p.task_button is not None or p.conv_id, 6) or page
-            out.update(ready=True, account=page.account_label or "（页面未显示）", task_mode=page.task_button is not None or bool(page.conv_id), conversation=page.conv_id)
-    except GdockError as exc:
-        out.update(ready=False, problem=str(exc))
-    finally:
-        driver.close()
+    seen = accounts.inspect(store, surface)
+    if not seen["ready"]:
+        return {**out, **seen}
+    return {**out, "ready": True, "account": seen["label"] or "（页面未显示）", "plan": seen["plan"] or "（页面未显示）", "model": seen["model"],
+            "task_mode": "未知（窗口停在一个已有对话里）" if seen["task_mode"] is None else seen["task_mode"], "conversation": seen["conversation"]}
+
+
+def list_accounts(store: Store, rescan: bool = False, enable=None, disable=None, budget: float = 45, progress=lambda surface, seen: None) -> dict:
+    """The accounts a task may go to. The first call, and `rescan`, opens every browser profile once."""
+    if not BRIDGE_EXE.exists():
+        raise GdockError("缺少 uia-bridge.exe，先运行 windows\\build.ps1")
+    for names, on in ((_clean(enable), True), (_clean(disable), False)):
+        for name in names:
+            if name not in accounts.surfaces():
+                raise BadRequest(f"没有这个账号：{name}。可选：{'、'.join(accounts.surfaces())}")
+            accounts.switch(store, name, on)
+    still_open = []
+
+    def seen(surface: str, result: dict) -> None:
+        progress(surface, result)
+        if result.get("left_open"):
+            still_open.append(surface)
+    left = accounts.scan(store, budget, progress=seen) if rescan or not accounts.view(store).managed else 0
+    out = {"accounts": accounts.listing(store)}
+    if still_open:
+        out["left_open"] = still_open
+    if left:
+        out["remaining"] = left
+        out["note"] = f"还有 {left} 个没识别完，用 rescan=true 再调用一次会接着扫描。"
+    elif accounts.view(store).unscanned():
+        out["note"] = "有新加的或换了登录账号的浏览器用户，用 rescan=true 重新扫描。"
     return out

@@ -32,6 +32,7 @@ class FakeGemini:
         self.at_edge = False
         self.die_parked = 0
         self.down = 0
+        self.closed = 0
         self.map = {}
 
     def bridge(self):
@@ -130,6 +131,9 @@ class FakeBridge:
                 page.parked += 1
                 page.at_edge = True
                 return {"parked": True, "record": {"hwnd": 7, "x": 5, "y": 6, "minimized": False, "topmost": False, "above": 0}}
+            if cmd == "close":
+                page.closed += 1
+                return {"closed": True}
             if cmd == "unpark":
                 assert a["x"] == 5
                 page.at_edge = False

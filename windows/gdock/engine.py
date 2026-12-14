@@ -13,10 +13,11 @@ import time
 import uuid
 from pathlib import Path
 
-from .errors import GdockError, LeaseLost, NeedsHuman, SendUncertain, UserBusy, WindowUnavailable
+from . import accounts
+from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from .gemini import Driver
 from .protocol import Answer, marker, next_message, parse_answer
-from .store import NEEDS_HUMAN, RUNNING, Store
+from .store import AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, Store, nothing_sent, open_choice
 from .workspace import Workspace, write_file
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
@@ -29,6 +30,7 @@ MAX_NEEDS = 5  # rounds of "please send me these files"
 MAX_NUDGES = 2  # answers that stopped without the DONE line
 IDLE_POLLS = 5  # quiet polls before an answer counts as stopped
 MAX_WINDOW_FAILURES = 6
+MAX_WINDOW_FAILURES_AUTO = 3  # before a task that may go to any account tries the next one
 MAX_RESPAWNS = 5
 HUMAN_WAIT = 2 * 3600.0
 
@@ -138,12 +140,24 @@ class Worker:
                     if human_since or task["state"] == NEEDS_HUMAN:
                         human_since = 0.0
                         self.set(state=RUNNING)
+                        accounts.recovered(self.store, task["surface"])
                         self.say("已恢复，继续执行")
                 except UserBusy as exc:
                     self.say(str(exc))
                     self.sleep(5)
                     self._extend(began)
-                except NeedsHuman as exc:
+                except AccountChanged as exc:
+                    self.say(str(exc))
+                    self._line_up(self.task()["options"])
+                    failures, human_since = 0, 0.0
+                except (NeedsHuman, UnsupportedLayout) as exc:
+                    if isinstance(exc, accounts.BLOCKING):
+                        accounts.trouble(self.store, task["surface"], exc)
+                    if isinstance(exc, accounts.BLOCKING) and self._move_on(exc):
+                        failures, human_since = 0, 0.0
+                        continue
+                    if isinstance(exc, UnsupportedLayout):
+                        raise
                     self.say(str(exc))
                     if not human_since:
                         human_since = began
@@ -152,8 +166,14 @@ class Worker:
                         raise Finished("failed", str(exc), "needs_human") from exc
                     self.sleep(10)
                     self._extend(began)
+                except WindowBusy as exc:  # another task is at it; that is no failure
+                    self.say(str(exc))
+                    self.sleep(5)
                 except WindowUnavailable as exc:
                     failures += 1
+                    if failures >= MAX_WINDOW_FAILURES_AUTO and self._move_on(exc):
+                        failures, human_since = 0, 0.0
+                        continue
                     self.say(f"{exc}（第 {failures} 次，自动重试）")
                     if failures >= MAX_WINDOW_FAILURES:
                         raise Finished("failed", str(exc), exc.code) from exc
@@ -172,7 +192,7 @@ class Worker:
         self.set(deadline=self.task()["deadline"] + (time.time() - began))
 
     def _wait_turn(self) -> None:
-        tick = time.time()
+        tick, stuck = time.time(), 0.0
         while True:
             task = self.task()
             if task["cancel"]:
@@ -181,13 +201,47 @@ class Worker:
                 now = time.time()
                 task["deadline"], tick = task["deadline"] + now - tick, now
                 self.set(deadline=task["deadline"])
-            why = self.store.claim_slot(self.id, self.owner, MAX_PARALLEL)
+            names = accounts.surfaces()
+            why = self.store.claim_slot(self.id, self.owner, MAX_PARALLEL, lambda kv: accounts.View(kv, names))
             if not why:
+                # Always from the row: a worker that lost its lease in between may still point at another window.
+                self.driver.surface = surface = self.task()["surface"]
+                known = accounts.view(self.store)
+                if open_choice(task) and known.managed:
+                    plan = known.rows.get(surface, {}).get("plan")
+                    self.say(f"分配给 {surface}" + (f"（{plan}）" if plan else ""))
                 if not task["deadline"]:
                     self.set(deadline=time.time() + task["options"]["timeout_min"] * 60)
                 return
+            stuck = (stuck or time.time()) if why == NO_ACCOUNT else 0.0
+            if stuck and time.time() - stuck > HUMAN_WAIT:
+                raise Finished("failed", why, "no_account")
             self.say(f"排队中：{why}")
             self.sleep(2)
+
+    def _move_on(self, exc: GdockError) -> bool:
+        """The account cannot be used. If it was chosen for this task and nothing was sent yet, line up for another one."""
+        task, surface = self.task(), self.driver.surface
+        if not (task["options"].get("auto") and nothing_sent(task)) or not accounts.view(self.store).choices(task["mode"], without=surface):
+            return False
+        if not isinstance(exc, accounts.BLOCKING):
+            accounts.trouble(self.store, surface, exc)
+        self.store.log(self.id, f"{surface} 用不了，换一个账号：{exc}")
+        self._line_up({**task["options"], "skipped": {**task["options"].get("skipped", {}), surface: str(exc)}})
+        return True
+
+    def _line_up(self, options: dict) -> None:
+        self.set(surface=AUTO, state=QUEUED, account="", options=options)
+        self._wait_turn()
+
+    def _confirm_account(self, ui, task: dict) -> None:
+        """The account was chosen by what the scan saw, so whoever is signed in now has to be the same one."""
+        seen = ui.describe()
+        if not seen["account"]:
+            raise WindowUnavailable(f"看不到 {task['surface']} 现在登录的是哪个账号")
+        if seen["account"] != task["account"]:
+            accounts.remember(self.store, task["surface"], ready=True, problem="", **seen)
+            raise AccountChanged(f"{task['surface']} 换了登录账号，重新扫描后才会再用它，先换一个")
 
     # ---- send --------------------------------------------------------------------------
 
@@ -209,7 +263,15 @@ class Worker:
                     raise NeedsHuman(f"无法确认第 {n} 轮消息是否已经发出。请在 Gemini 里找开头是 {marker(self.id, n)} 的消息并打开那条对话，任务会自动继续；如果确实没有，请先取消任务，再重新派发或追问")
                 self.say(f"确认第 {n} 轮消息没有发出，重新发送")
                 self.set(sending=0)
-            account = task["account"]
+            account, first, names = task["account"], bool(task["options"].get("auto")) and n == 1 and not task["conv_id"], accounts.surfaces()
+            allowed = lambda kv: not first or not accounts.View(kv, names).barred(task["surface"])  # noqa: E731
+            if not allowed(self.store.kv_all("account")):
+                ui.drop_draft(ui.read(), self.id, n)
+                raise AccountChanged(f"{task['surface']} 已停用，换一个账号")
+
+            def committing() -> None:
+                if not self.store.begin_send(self.id, self.owner, allowed):
+                    raise AccountChanged(f"{task['surface']} 刚刚被停用，换一个账号")
             if task["conv_id"]:
                 page = ui.open_conversation(task["conv_id"], account)
                 if page.generating:
@@ -220,14 +282,17 @@ class Worker:
                     return
             else:
                 page = ui.start_conversation(task["mode"])
+                if first and accounts.view(self.store).managed and page.account != account:
+                    self._confirm_account(ui, task)
                 ui.check_account(page, account)
                 account = account or page.account
                 self.set(account=account)
+                accounts.recovered(self.store, task["surface"], task_mode=task["mode"] == "task")
             self.say(f"正在发送第 {n} 轮")
             self.count("send_lookups", reset=True)
             try:
                 # `sending` is recorded right before the click: a crash from there on means "look first".
-                conv_id = ui.send(text, self.id, n, task["conv_id"], account, committing=lambda: self.set(sending=1))
+                conv_id = ui.send(text, self.id, n, task["conv_id"], account, committing=committing)
             except SendUncertain as exc:
                 self.say(str(exc))
                 return

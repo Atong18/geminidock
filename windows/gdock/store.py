@@ -12,13 +12,19 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 
 from .errors import LeaseLost
+
+if TYPE_CHECKING:
+    from .accounts import View
 
 STATE_DIR = Path(os.environ.get("GEMINIDOCK_STATE_DIR") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "geminidock").absolute()
 LEASE_SECONDS = 45.0
 QUEUED, RUNNING, NEEDS_HUMAN = "queued", "running", "needs_human"
 ACTIVE = (QUEUED, RUNNING, NEEDS_HUMAN)
+AUTO = "auto"  # the surface of a queued task that may go to any account
+NO_ACCOUNT = "没有能接这个任务的账号，用 accounts 查看原因"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -34,6 +40,15 @@ CREATE TABLE IF NOT EXISTS events (task_id TEXT NOT NULL, ts REAL NOT NULL, text
 CREATE INDEX IF NOT EXISTS events_by_task ON events(task_id, ts);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
+
+
+def open_choice(task: dict) -> bool:
+    """May this task still go to any account? Not after something may have been sent."""
+    return task["surface"] == AUTO or (bool(task["options"].get("auto")) and task["state"] == QUEUED and nothing_sent(task))
+
+
+def nothing_sent(task: dict) -> bool:
+    return task["round"] == 1 and task["phase"] == "send" and not task["sending"] and not task["conv_id"]
 
 
 class Store:
@@ -151,8 +166,13 @@ class Store:
             except sqlite3.IntegrityError:  # the same brief is already running as another task
                 return False
 
-    def claim_slot(self, task_id: str, owner: str, limit: int) -> str:
-        """Move queued -> running when it is this task's turn. Returns '' on success, else what it waits for."""
+    def claim_slot(self, task_id: str, owner: str, limit: int, look: Callable[[dict[str, str]], "View"] | None = None) -> str:
+        """Move queued -> running when it is this task's turn. Returns '' on success, else what it waits for.
+
+        A task whose account is open gets one here: the best plan that has a free slot, and among equals the
+        least busy one. Tasks that came first go first, unless they cannot start yet. `look` turns the stored account records into a view; it is called inside the
+        transaction, so an account that was just switched off is never taken.
+        """
         now = time.time()
         with self._db(write=True) as db:
             me = self._task(db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone())
@@ -166,14 +186,54 @@ class Store:
             same_dir = next((t for t in busy if _overlap(t["dir"], me["dir"])), None)
             if same_dir:
                 return f"任务 {same_dir['task_id']} 正在改同一个目录"
-            if sum(t["surface"] == me["surface"] for t in busy) >= limit:
-                return f"{me['surface']} 已有 {limit} 个任务在跑"
-            ahead = [t for t in alive if t["state"] == QUEUED and t["surface"] == me["surface"] and (t["created"], t["task_id"]) < (me["created"], task_id)
-                     and not any(_overlap(t["dir"], b["dir"]) for b in busy)]
+            view = look(self._kv(db, "account")) if look else None
+            per_mode = {m: view.choices(m) for m in ("task", "chat")} if view else {}
+
+            def account(t: dict) -> str:
+                return t["account"] or (view.account(t["surface"]) if view else "")
+
+            def options(t: dict) -> dict[str, tuple[int, str]]:
+                if open_choice(t) and view and view.managed:
+                    return per_mode[t["mode"]]
+                if t["surface"] == AUTO or (open_choice(t) and view and view.barred(t["surface"])):
+                    return {}
+                return {t["surface"]: (0, account(t))}
+
+            # The desktop app and a browser profile can be the same Google account, so both window and account count.
+            taken = [(t["surface"], account(t)) for t in busy]
+
+            def free(t: dict) -> dict[str, tuple[int, int]]:
+                load = {s: sum(s == w or bool(a) and a == b for w, b in taken) for s, (_, a) in options(t).items()}
+                return {s: (-options(t)[s][0], n) for s, n in load.items() if n < limit}
+
+            mine, open_to_me = options(me), free(me)
+            if not mine:
+                return NO_ACCOUNT
+            if not open_to_me:
+                return f"{'、'.join(mine)} 已各有 {limit} 个任务在跑" if len(mine) > 1 else f"{next(iter(mine))} 已有 {limit} 个任务在跑"
+
+            def rival(t: dict) -> bool:
+                """Came first, could start right now, and wants something this task wants."""
+                if t["state"] != QUEUED or (t["created"], t["task_id"]) > (me["created"], task_id) or any(_overlap(t["dir"], b["dir"]) for b in busy) or not free(t):
+                    return False
+                return _overlap(t["dir"], me["dir"]) or any(s == x or bool(a) and a == y for s, (_, a) in options(t).items() for x, (_, y) in mine.items())
+
+            ahead = sum(map(rival, alive))
             if ahead:
-                return f"前面还有 {len(ahead)} 个任务"
-            db.execute("UPDATE tasks SET state=?, started=CASE WHEN started=0 THEN ? ELSE started END WHERE task_id=?", (RUNNING, now, task_id))
+                return f"前面还有 {ahead} 个任务"
+            surface = min(open_to_me, key=open_to_me.get)  # best plan, then least busy; the first one wins a tie
+            db.execute("UPDATE tasks SET state=?, surface=?, account=?, started=CASE WHEN started=0 THEN ? ELSE started END WHERE task_id=?",
+                       (RUNNING, surface, mine[surface][1] if open_choice(me) else me["account"], now, task_id))
             return ""
+
+    def begin_send(self, task_id: str, lease: str, allowed: Callable[[dict[str, str]], bool]) -> bool:
+        """Note that send is about to be pressed, unless the account was switched off in the meantime."""
+        with self._db(write=True) as db:
+            if not allowed(self._kv(db, "account")):
+                return False
+            if db.execute("UPDATE tasks SET sending=1 WHERE task_id=? AND owner=? AND heartbeat>=?", (task_id, lease, time.time() - LEASE_SECONDS)).rowcount == 0:
+                raise LeaseLost(f"task {task_id} is handled by another worker")
+            return True
 
     # ---- events and small values -------------------------------------------------------
 
@@ -193,6 +253,22 @@ class Store:
 
     def kv_set(self, key: str, value: str) -> None:
         with self._db(write=True) as db:
+            db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
+
+    @staticmethod
+    def _kv(db, prefix: str) -> dict[str, str]:
+        return {r["k"]: r["v"] for r in db.execute("SELECT k,v FROM kv WHERE substr(k,1,?)=?", (len(prefix), prefix))}
+
+    def kv_all(self, prefix: str) -> dict[str, str]:
+        """Every value whose key starts with `prefix`."""
+        with self._db() as db:
+            return self._kv(db, prefix)
+
+    def kv_merge(self, key: str, **fields) -> None:
+        """Change some fields of a value that is a JSON object."""
+        with self._db(write=True) as db:
+            row = db.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+            value = json.dumps({**(json.loads(row["v"]) if row else {}), **fields}, ensure_ascii=False)
             db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, value))
 
     def claim_window(self, surface: str, hwnd: int) -> None:
