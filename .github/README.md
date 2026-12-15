@@ -5,7 +5,7 @@
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B（零第三方依赖）-3776AB)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 
-**让 Claude Code、Codex、Cursor、Antigravity 等主 Agent，把独立的活派给你自己的 Gemini 在后台完成。**
+**让 Claude Code、agy（Antigravity）等主 Agent，把独立的活派给你自己的 Gemini 在后台完成。** 这两个已实测；Codex、Cursor 按标准 MCP 配置接入，还没实测。
 
 写测试、修 bug、改文档这类事，交给已登录的 Gemini 桌面端或网页端。改动自动写回项目并运行验收命令，不合格就退回去改，主 Agent 最后检查结果。
 
@@ -31,7 +31,7 @@ cd geminidock\windows
 .\geminidock.cmd setup claude-code  # 或 codex / cursor / antigravity / claude-desktop
 ```
 
-重启主 Agent 后，用平常的话说就行，**不需要输入 `/` 命令或 `@`**：
+**`setup` 这一步必须做**，做完要重启主 Agent，否则它根本看不到这个工具。之后用平常的话说就行，**不需要输入 `/` 命令或 `@`**：
 
 > 用 geminidock 让 Gemini 给 `src/parser.py` 补单元测试，跑通后告诉我。
 

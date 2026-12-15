@@ -17,7 +17,9 @@ cd geminidock\windows
 .\geminidock.cmd setup antigravity  # 或 claude-code / codex / cursor / claude-desktop
 ```
 
-`setup` 会保留原有设置，改配置文件前先备份。完成后重启宿主生效，Claude Code 新开会话即可。其他宿主用 `setup print` 打印配置，自己粘贴。
+**这一步不能省**：不运行 `setup`，主 Agent 里就没有这个工具，说什么都不会触发。`setup` 会保留原有设置，改配置文件前先备份。完成后必须重启宿主，已经开着的 agy 或 Claude Code 会话不会自动加载。其他宿主用 `setup print` 打印配置，自己粘贴。
+
+接好后可以让主 Agent 列一下它的 MCP 工具，看有没有 `geminidock`；agy 也可以运行 `agy mcp list` 查看。目前在 agy 和 Claude Code 里实测可用；Codex、Cursor、Claude Desktop 按各自的标准配置写入，还没实测。
 
 ## 怎么触发
 
