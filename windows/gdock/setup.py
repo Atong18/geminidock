@@ -82,7 +82,7 @@ def _claude_code(e: dict) -> str:
     def run(*args: str) -> str:
         """'' on success, else what went wrong."""
         try:
-            done = subprocess.run([exe, "mcp", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            done = subprocess.run([exe, "mcp", *args], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
         except OSError as exc:
             return str(exc)
         return "" if done.returncode == 0 else done.stderr.strip() or done.stdout.strip() or f"exit code {done.returncode}"
@@ -120,7 +120,9 @@ def install(agent: str) -> str:
     raw = path.read_text("utf-8-sig").strip() if path.exists() else ""
     try:
         data = json.loads(raw) if raw else {}
-        data.setdefault("mcpServers", {})[NAME] = e
+        servers = data.setdefault("mcpServers", {})
+        old_env = (servers.get(NAME) or {}).get("env") if isinstance(servers.get(NAME), dict) else None
+        servers[NAME] = {**e, "env": old_env} if old_env else e  # settings the person added stay
     except (ValueError, AttributeError, TypeError) as exc:
         raise GdockError(f"{path} 不是能识别的配置，没有改动：{exc}") from exc
     _save(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from .bridge import Bridge, BridgeDead, BridgeError
-from .errors import AccountBlocked, BadRequest, GdockError, NeedsHuman, NoTaskMode, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
+from .errors import AccountBlocked, BadRequest, GdockError, NeedsHuman, NoModel, NoTaskMode, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from .page import Page, read_page
 from .protocol import marker
 from .store import STATE_DIR, Store
@@ -27,6 +27,16 @@ USER_IDLE_MS = 60_000
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 BREAKAWAY = 0x01000000
 PROFILE = re.compile(r"[\w .-]{1,40}")
+# Models a task may run on, best first. Pages translated by the browser name them in Chinese.
+MODELS = [m.strip() for m in os.environ.get("GEMINIDOCK_MODELS", "Carbon,Neon").split(",") if m.strip()]
+MODEL_NAMES = {"carbon": "碳", "neon": "霓虹", "hydrogen": "氢"}
+ACCEPT_CONSENT = os.environ.get("GEMINIDOCK_ACCEPT_TASK_CONSENT") == "1"  # agree to the Task mode consent on the person's behalf
+TOP_LEVEL = re.compile(r"\s(高|High|極高|极高|Max)$", re.I)  # "Carbon 高": the highest thinking level
+
+
+def is_model(name: str, model: str) -> bool:
+    name = name.casefold()
+    return model.casefold() in name or MODEL_NAMES.get(model.casefold(), "\0") in name
 LOOK_BACK = 12  # conversations searched for a message that may already have been sent
 
 
@@ -257,6 +267,7 @@ class Ui:
 
     def __init__(self, bridge: Bridge, hwnd: int, surface: str, deadline: float = float("inf")):
         self.deadline = deadline
+        self.alert = True  # flash the taskbar button when only the person can go on
         self.bridge = bridge
         self.hwnd = hwnd
         self.surface = surface
@@ -291,10 +302,16 @@ class Ui:
         """Wait for a loaded, signed-in page without a blocking dialog."""
         # A narrow browser window hides the account button inside a conversation, so turns also count as loaded.
         loaded = lambda p: p.dialog or p.signed_out or p.unsupported or (p.editor is not None and (p.account or p.turns or p.foreign_turn_last))  # noqa: E731
-        page = self.until(lambda p: loaded(p) or (p.editor is None and p.covered_by is not None), 45)
-        if page and not loaded(page):
-            self._close_sidebar(page)
-            page = self.until(loaded, 15)
+        page = self.until(lambda p: loaded(p) or (p.editor is None and (p.covered_by is not None or p.upsell is not None)), 45)
+        for _ in range(3):  # offers and introductions are turned down, one after the other
+            if page and (page.upsell is not None or page.decline is not None) and not self.in_use():
+                self.bridge.call("invoke", i=page.upsell if page.upsell is not None else page.decline)
+                page = self.until(loaded, 15)
+            elif page and not loaded(page):
+                self._close_sidebar(page)
+                page = self.until(loaded, 15)
+            else:
+                break
         if page is None:
             page = self.read()
             if page.editor is None:
@@ -302,9 +319,19 @@ class Ui:
         if page.unsupported and page.editor is None:
             raise UnsupportedLayout(f"{self.surface} 的账号（{page.account_label or '未知'}）用的是 Gemini 实验性新界面，它的输入框不支持后台填写。请换桌面端（surface=app）或另一个账号")
         if page.signed_out:
-            raise AccountBlocked(f"{self.surface} 里的 Gemini 还没登录，请登录后会自动继续")
+            self.flash()
+            raise AccountBlocked(f"{self.surface} 里的 Gemini 还没登录，请登录后会自动继续（任务栏上闪烁的就是那个窗口）")
+        if page.consent:
+            agree = next((i for i, n in page.consent_buttons if n.casefold() in ("continue", "继续", "繼續", "同意", "agree", "i agree")), None)
+            if ACCEPT_CONSENT and agree is not None and not self.in_use():
+                self.bridge.call("invoke", i=agree)
+                if self.until(lambda p: not p.consent, 10):
+                    return self.ready()
+            self.flash()
+            raise AccountBlocked(f"{self.surface} 第一次用任务模式，Gemini 要你本人同意一次：请在任务栏上闪烁的 Gemini 窗口里点「Continue / 继续」，任务会自动接着做")
         if page.dialog:
-            raise AccountBlocked(f"Gemini 弹出了需要你确认的窗口：{page.dialog[:120]}")
+            self.flash()
+            raise AccountBlocked(f"Gemini 弹出了需要你确认的窗口（任务栏上闪烁的那个）：{page.dialog[:120]}")
         return page
 
     def describe(self) -> dict:
@@ -325,7 +352,14 @@ class Ui:
         self._close_sidebar(page)
         return {**seen, "account": page.account, "label": page.account_label, "plan": page.plan}
 
+    def flash(self) -> None:
+        if self.alert:
+            with contextlib.suppress(BridgeError):
+                self.bridge.call("flash", hwnd=self.hwnd)
+
     def _may_navigate(self, page: Page) -> None:
+        if page.generating and page.foreign_turn_last:
+            raise UserBusy("Gemini 窗口里你自己的对话还在生成，等它结束再开新对话")
         if self.in_use():
             raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
         if page.draft and not page.draft.startswith("[GDOCK "):
@@ -439,6 +473,72 @@ class Ui:
         if page is None:
             raise SendUncertain("消息已出现，但对话还没有拿到 ID")
         return page.conv_id
+
+    def use_model(self, wanted: list[str] = MODELS) -> tuple[str, list[str]]:
+        """Switch to the first model of `wanted` that this account may use, at its highest thinking level, and check that it took.
+
+        Returns the model as the page names it, and the models that turned out to need a bigger plan.
+        """
+        locked: list[str] = []
+        if not wanted:
+            return "", locked
+        page = self.until(lambda p: p.model_button is not None, 10) or self.read()
+        if page.model_button is None:
+            raise NoModel(f"{self.surface} 的页面上找不到模型选择，没法确认用的是 {'或'.join(wanted)}")
+        if is_model(page.model, wanted[0]) and (page.model.strip() == wanted[0] or TOP_LEVEL.search(page.model)):
+            return page.model, locked  # already there; the button names the thinking level when there is one
+        for model in wanted:
+            page = menu = self._model_menu(page)
+            choice = next((o for o in menu.model_options if is_model(o[1], model)), None)
+            if choice is None or not choice[3]:
+                locked.append(model)
+                continue
+            if not choice[2]:
+                self.bridge.call("invoke", i=choice[0])
+                page = self.until(lambda p: p.upsell is not None or (not p.model_options and is_model(p.model, model)), 5) or self.read()
+                if page.upsell is not None:  # "Unlock 4 Carbon": this plan does not have it
+                    self.bridge.call("invoke", i=page.upsell)
+                    page = self.until(lambda p: p.upsell is None, 5) or self.read()
+                    locked.append(model)
+                    continue
+                menu = self._model_menu(page)
+            if menu.thinking_button is not None:
+                self._press(menu.thinking_button, "expand", "invoke")
+                levels = self.until(lambda p: p.thinking_options, 5)
+                top = levels.thinking_options[-1] if levels else None
+                if top and not top[2]:
+                    self.bridge.call("invoke", i=top[0])
+                    self.until(lambda p: not p.thinking_options, 5)
+            page = self._close_model_menu()
+            if not is_model(page.model, model):
+                raise NoModel(f"{self.surface} 没能切到 {model}（现在是 {page.model or '未知'}），这次没有发送")
+            return page.model, locked
+        self._close_model_menu()
+        raise NoModel(f"{self.surface} 用不了 {'或'.join(wanted)}，这个账号先不用", locked)
+
+    def _model_menu(self, page: Page) -> Page:
+        if not page.model_options:
+            self._press(page.model_button, "expand", "invoke")
+            page = self.until(lambda p: p.model_options, 5)
+            if page is None:
+                raise NoModel(f"{self.surface} 的模型菜单没有打开")
+        return page
+
+    def _close_model_menu(self) -> Page:
+        page = self.read()
+        if page.model_options and page.model_button is not None:
+            self._press(page.model_button, "collapse", "invoke")
+            page = self.until(lambda p: not p.model_options, 3) or self.read()
+        return page
+
+    def _press(self, i: int, *ways: str) -> None:
+        for n, way in enumerate(ways):
+            try:
+                self.bridge.call(way, i=i)
+                return
+            except BridgeError:
+                if n == len(ways) - 1:
+                    raise
 
     def drop_draft(self, page: Page, task_id: str, round_no: int) -> None:
         """Empty the input box if it holds this very message. Another task may need its own to recover from a crash."""

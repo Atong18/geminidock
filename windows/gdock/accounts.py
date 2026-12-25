@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import time
 
 from . import gemini
-from .errors import AccountBlocked, GdockError, NoTaskMode, UnsupportedLayout, WindowBusy
+from .errors import AccountBlocked, GdockError, NoModel, NoTaskMode, UnsupportedLayout, WindowBusy
 from .store import NEEDS_HUMAN, RUNNING, Store
 
 RETRY_AFTER = 3600.0  # an account that stopped working gets another try after this long
 SCAN_LIFETIME = 900.0  # a scan cut into several calls counts as one for this long
+ALLOW_FREE = os.environ.get("GEMINIDOCK_ALLOW_FREE") == "1"  # free accounts, or ones whose plan was never seen
 SCAN_ONE = 25.0  # seconds for one account when the whole scan has a time limit
 
 
@@ -57,8 +59,12 @@ class View:
             return "已停用"
         if not r.get("scanned"):  # only `check` has looked at it, or nobody
             return "还没识别，请重新扫描"
+        if gemini.MODELS and set(gemini.MODELS) <= set(r.get("locked", [])):
+            return f"用不了 {'或'.join(gemini.MODELS)}（套餐不够），换套餐后请重新扫描"
         if not r.get("ready") and not (r.get("enrolled") and self.now - r["checked"] > RETRY_AFTER):
             return r.get("problem") or "不可用"
+        if not ALLOW_FREE and rank(r.get("plan", "")) == 0:
+            return "免费账号，不使用" if r.get("plan") else "没读到套餐，不使用"
         if not r.get("enrolled") or r.get("account") != r["enrolled"]:
             return "登录的账号和扫描时不同，请重新扫描" if r.get("enrolled") else "没看到登录的是哪个账号，请重新扫描"
         return "没有任务模式，只能接 mode=chat" if mode == "task" and r.get("task_mode") is False else ""
@@ -112,6 +118,9 @@ def trouble(store: Store, surface: str, exc: GdockError) -> None:
     """A task found out that the account cannot be used: keep new tasks away from it."""
     if isinstance(exc, NoTaskMode):
         remember(store, surface, task_mode=False)
+    elif isinstance(exc, NoModel) and exc.locked:
+        old = json.loads(store.kv_get(f"account:{surface}") or "{}").get("locked", [])
+        remember(store, surface, ready=False, problem=str(exc), locked=sorted({*old, *exc.locked}))
     else:
         remember(store, surface, ready=False, problem=str(exc))
 
@@ -142,6 +151,8 @@ def inspect(store: Store, surface: str, enroll: bool = False, limit: float = flo
                 found.pop("task_mode", None)
         if late and not seen["ready"] and old.get("enrolled"):
             found = {}  # out of time says little about an account that worked; a task will find out
+        if found.get("plan") and old.get("plan") and found["plan"] != old["plan"]:
+            found["locked"] = []  # a new plan may have the models the old one lacked
         if enroll:
             found.update(scanned=time.time(), **({"enrolled": found["account"]} if found.get("account") else {}))
         remember(store, surface, **found)
@@ -151,6 +162,7 @@ def inspect(store: Store, surface: str, enroll: bool = False, limit: float = flo
     driver.deadline = time.monotonic() + limit
     try:
         with driver.session(lock_timeout=30) as ui:
+            ui.alert = False  # a look around does not ask the person for anything
             try:
                 seen = {"ready": True, "problem": "", **ui.describe()}
             except GdockError as exc:

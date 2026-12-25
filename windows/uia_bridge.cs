@@ -36,6 +36,8 @@ static class UiaBridge
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [StructLayout(LayoutKind.Sequential)] struct FLASHWINFO { public uint Size; public IntPtr Hwnd; public uint Flags, Count, Timeout; }
+    [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FLASHWINFO f);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
@@ -159,6 +161,12 @@ static class UiaBridge
                     PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
                     for (int n = 0; n < 60 && IsWindow(h); n++) Thread.Sleep(50);
                     return new Dictionary<string, object> { { "closed", !IsWindow(h) } };
+                }
+            case "flash": // blink the taskbar button until the person looks at the window; it is not raised
+                {
+                    var f = new FLASHWINFO { Size = (uint)Marshal.SizeOf(typeof(FLASHWINFO)), Hwnd = new IntPtr(Convert.ToInt64(r["hwnd"])), Flags = 0x2 | 0xC };
+                    FlashWindowEx(ref f); // FLASHW_TRAY | FLASHW_TIMERNOFG
+                    return Ok();
                 }
             case "yield_focus": // give the foreground back to whatever was in front before this window opened
                 {

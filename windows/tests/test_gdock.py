@@ -28,6 +28,8 @@ from gdock.protocol import check_brief, parse_answer, parse_brief  # noqa: E402
 from gdock.store import LEASE_SECONDS, Store  # noqa: E402
 from gdock.workspace import Workspace, matches  # noqa: E402
 
+REAL_READY = gemini.Ui.ready
+
 BRIEF = {"background": "一个小项目", "goal": "把 x 改成 2", "scope": "只改 a.py", "acceptance": "a.py 里 x == 2"}
 PASS = f'"{sys.executable}" -c "import a; assert a.x == 2"'
 
@@ -351,7 +353,7 @@ class EngineTests(TaskCase):
     def test_edit_checks_and_rework(self):
         """First answer fails the check, the failure goes back to the same conversation, the second passes."""
         def answer(msg, cid):
-            value = 2 if "acceptance checks fail" in msg else 3
+            value = 2 if "but these acceptance checks fail" in msg else 3
             before = 3 if value == 2 else 1
             return f"{block(f'@@edit: a.py{chr(10)}<<<<<<< SEARCH{chr(10)}x = {before}{chr(10)}======={chr(10)}x = {value}{chr(10)}>>>>>>> REPLACE{chr(10)}@@end')}\n{REPORT}\n{done(msg)}"
         page = FakeGemini(answer)
@@ -365,6 +367,25 @@ class EngineTests(TaskCase):
             self.assertIn(part, first)
         self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py"])
         self.assertEqual((root / "a.py").read_text(), "x = 1\n")
+
+    def test_failures_from_before_the_task_are_not_sent_back(self):
+        """Seen on a real project: two tests that always failed on this computer sent finished work back twice, then failed it."""
+        def answer(msg, cid):
+            return f"{block(f'@@edit: a.py{chr(10)}<<<<<<< SEARCH{chr(10)}x = 1{chr(10)}======={chr(10)}x = 2{chr(10)}>>>>>>> REPLACE{chr(10)}@@end')}\n{REPORT}\n{done(msg)}"
+        for breaks, brief_names_it, want, sends in ((False, False, "done", 1), (True, False, "failed", 4), (False, True, "failed", 4)):
+            root = self.project()
+            (root / "check.py").write_text(
+                "import sys, a\nfails = ['tests/t.py::test_old']\n"
+                f"if a.x == 2 and {breaks}: fails.append('tests/t.py::test_new')\n"
+                "print('\\n'.join(f'FAILED {f} - boom' for f in fails)); sys.exit(1)\n")
+            page = FakeGemini(answer)
+            brief = {**BRIEF, "goal": "把 x 改成 2" + ("，并修好 test_old" if brief_names_it else "")}
+            out = api.dispatch(self.store, dir=str(root), brief=brief, worker=self.start(page), surface="app", files=["a.py"], checks=[f'"{sys.executable}" check.py'])
+            out = api.wait(self.store, out["task_id"], 40)
+            self.assertEqual((out["state"], len(page.sent)), (want, sends), (breaks, brief_names_it))
+            self.assertIn("tests/t.py::test_old", page.sent[0][1])  # told before it started
+            if want == "done":
+                self.assertIn("任务开始前就失败", out["result"])
 
     def test_need_files_then_followup_stays_in_conversation(self):
         def answer(msg, cid):
@@ -703,7 +724,7 @@ class AccountTests(TaskCase):
         return why or self.store.get(task_id)["surface"]
 
     def test_best_plan_first_then_the_least_busy(self):
-        self.plans(app="Pro", default="Ultra", p1="Free", p3="Ultra")
+        self.plans(app="Pro", default="Ultra", p1="Plus", p3="Ultra")
         self.assertEqual([self.claim(self.add()) for _ in range(7)],
                          ["web:Default", "web:Profile 3", "web:Default", "web:Profile 3", "app", "app", "web:Profile 1"])
 
@@ -780,7 +801,7 @@ class AccountTests(TaskCase):
     def test_switched_off_while_queued_from_before_the_scan(self):
         task, named = self.add(), self.add(surface="app")
         self.assertEqual(self.store.get(task)["surface"], "app")
-        self.plans(app="Ultra", default="Free")
+        self.plans(app="Ultra", default="Plus")
         accounts.switch(self.store, "app", False)
         self.assertEqual((self.claim(task), self.claim(named)), ("web:Default", "app"))
 
@@ -861,6 +882,101 @@ class AccountTests(TaskCase):
     @staticmethod
     def page(name):
         return FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", account=f"{name}@x.com")
+
+    def test_free_accounts_are_not_used(self):
+        self.plans(app="Free", default="Pro", p1="")
+        self.assertEqual(self.choices(), ["web:Default"])
+        with self.assertRaises(GdockError) as cm:
+            self.add(surface="app")
+        self.assertIn("免费", str(cm.exception))
+        with mock.patch.object(accounts, "ALLOW_FREE", True):
+            self.assertEqual(self.choices(), ["app", "web:Default", "web:Profile 1"])
+
+    def test_best_model_is_chosen_before_sending(self):
+        self.plans(app="Pro")
+        for offered, want in (({"Hydrogen": True, "Neon": True, "Carbon": True}, "Carbon"), ({"Hydrogen": True, "Neon": True, "Carbon": False}, "Neon")):
+            page = self.page("app")
+            page.model, page.models = "Hydrogen", offered
+            out, _ = self.run_auto({"app": page})
+            self.assertEqual((out["state"], page.model, page.picker), ("done", want, False))
+
+    def test_model_of_a_bigger_plan_is_declined_and_remembered(self):
+        """Seen on a Pro account: choosing Carbon brings up "Unlock 4 Carbon", which is turned down."""
+        self.plans(app="Pro")
+        page = self.page("app")
+        page.model, page.models, page.thinking = "Hydrogen", {"Hydrogen": True, "Neon": True, "Carbon": "upsell"}, "低"
+        out, worker = self.run_auto({"app": page})
+        self.assertEqual((out["state"], page.model, page.thinking, page.offer), ("done", "Neon", "高", False))
+        self.assertEqual(accounts.view(self.store).rows["app"]["locked"], ["Carbon"])
+        page.models["Carbon"] = "never asked again"
+        page.model = "Hydrogen"
+        api.followup(self.store, out["task_id"], "再来", worker=worker)
+        self.assertEqual((_until_final(self.store, out["task_id"])["state"], page.model), ("done", "Neon"))
+
+    def test_an_offer_left_on_the_page_is_turned_down(self):
+        page = self.page("app")
+        page.offer = True
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNotNone(ui.ready().editor)
+        self.assertFalse(page.offer)
+
+    def test_offers_are_turned_down_but_consent_is_left_to_the_person(self):
+        page = self.page("app")
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            page.dialog, page.dialog_buttons = "解锁最适合你的 Gemini", ["不关联内容应用，直接使用", "继续"]
+            self.assertIsNotNone(ui.ready().editor)
+            self.assertEqual(page.answer_given, "不关联内容应用，直接使用")
+            page.dialog, page.dialog_buttons, page.answer_given = "Hand off tasks to Gemini", ["No thanks", "Continue"], None
+            with self.assertRaises(gemini.AccountBlocked) as cm:
+                ui.ready()
+            self.assertIn("Continue", str(cm.exception))
+            self.assertEqual((page.answer_given, page.flashed), (None, 1))
+            page.foreground, page.idle_ms = True, 0  # the person is at it: nothing is clicked for them
+            page.dialog, page.dialog_buttons = "Unlock", ["Not now"]
+            with self.assertRaises(gemini.AccountBlocked):
+                ui.ready()
+            self.assertIsNone(page.answer_given)
+
+    def test_consent_is_given_only_when_allowed(self):
+        page = self.page("app")
+        page.dialog, page.dialog_buttons = "Hand off tasks to Gemini", ["No thanks", "Continue"]
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), mock.patch.object(gemini, "ACCEPT_CONSENT", True), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNotNone(ui.ready().editor)
+        self.assertEqual(page.answer_given, "Continue")
+
+    def test_a_running_chat_of_the_person_is_not_left(self):
+        page = self.page("app")
+        page.conversations["0000000000000001"] = [["我自己的问题", "回答", 50]]
+        page.current = "0000000000000001"
+        with gemini.Driver("app", self.store, page.bridge).session() as ui, self.assertRaises(gemini.UserBusy):
+            ui.start_conversation("task")
+        self.assertEqual(page.current, "0000000000000001")
+
+    def test_another_account_signed_in_is_noticed_before_the_page_changes(self):
+        self.plans(app="Pro", default="Pro")
+        accounts.remember(self.store, "app", **_signed_in("someone"))
+        other, good = self.page("app"), self.page("default")
+        other.conversations["0000000000000001"] = [["我自己的问题", "回答", 0]]
+        other.current = "0000000000000001"
+        with mock.patch.object(gemini.Ui, "describe", lambda ui: {"account": ui.read().account, "label": "", "plan": "Pro", "model": "", "task_mode": True, "conversation": ""}):
+            out, _ = self.run_auto({"app": other, "web:Default": good})
+        self.assertEqual((out["state"], out["surface"], other.current, other.sent), ("done", "web:Default", "0000000000000001", []))
+
+    def test_account_without_the_models_is_left_out(self):
+        self.plans(app="Ultra", default="Pro")
+        poor, good = self.page("app"), self.page("default")
+        poor.model, poor.models = "Hydrogen", {"Hydrogen": True, "Neon": "upsell", "Carbon": "missing"}
+        out, _ = self.run_auto({"app": poor, "web:Default": good})
+        self.assertEqual((out["state"], out["surface"], poor.sent, poor.offer), ("done", "web:Default", [], False))
+        self.assertIn("套餐不够", accounts.view(self.store).why_not("app", "task"))
+
+    def test_no_good_model_means_no_send(self):
+        self.plans(app="Ultra", default="Pro")
+        poor, good = self.page("app"), self.page("default")
+        poor.model, poor.models = "Hydrogen", {"Hydrogen": True, "Neon": False, "Carbon": False}
+        out, _ = self.run_auto({"app": poor, "web:Default": good})
+        self.assertEqual((out["state"], out["surface"], poor.sent, poor.draft, len(good.sent)), ("done", "web:Default", [], "", 1))
+        self.assertIn("Carbon或Neon", out["skipped_accounts"]["app"])
 
     def test_moves_on_before_the_first_message_only(self):
         self.plans(app="Pro", default="Ultra")
@@ -978,7 +1094,7 @@ class AccountTests(TaskCase):
 
         def look(store, surface, enroll, limit):
             looked.append((surface, limit))
-            accounts.remember(store, surface, ready=True, plan="Free", task_mode=True, account=surface, enrolled=surface, scanned=time.time())
+            accounts.remember(store, surface, ready=True, plan="Pro", task_mode=True, account=surface, enrolled=surface, scanned=time.time())
             return {"ready": True}
         accounts.switch(self.store, "web:Profile 1", False)
         self.assertEqual(accounts.scan(self.store, accounts.SCAN_ONE - 1, look), 2)  # no time for a second one
@@ -1013,6 +1129,7 @@ class AccountTests(TaskCase):
             seen.update(account=_account("else"))
             accounts.inspect(self.store, "app")  # `check` on a window where someone else signed in
             self.assertEqual(self.choices(), [])
+            seen.update(plan="Pro")
             accounts.inspect(self.store, "app", enroll=True)
             self.assertEqual(self.choices("chat"), ["app"])
 
@@ -1138,6 +1255,27 @@ class McpTests(unittest.TestCase):
         by_id = {r["id"]: r for r in replies if r["id"] is not None}
         self.assertEqual([by_id[n]["error"]["code"] for n in (1, 2, 3, 5)], [-32600, -32602, -32602, -32602])
         self.assertEqual(by_id[4]["result"]["protocolVersion"], "2025-06-18")
+
+    def test_listing_files_does_not_wait_for_the_host(self):
+        """Seen in agy: while the server's main thread waits for the next message, git (started through Git\\cmd)
+        hung on the inherited input until the host gave up after three minutes, so dispatch never answered in time."""
+        root = Path(tempfile.mkdtemp(prefix="gdock-git-"))
+        (root / "a.py").write_text("x = 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, capture_output=True)
+        code = ("import sys, threading; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from gdock.workspace import Workspace\n"
+                "threading.Thread(target=lambda: (print(len(Workspace(Path(sys.argv[2]), Path(sys.argv[2])).all_files()), flush=True)), daemon=True).start()\n"
+                "sys.stdin.buffer.readline()\n")
+        wrapper = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git" / "cmd"
+        env = {**os.environ, "PATH": f"{wrapper};{os.environ['PATH']}"}
+        proc = subprocess.Popen([sys.executable, "-c", code, str(HERE.parent), str(root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        got = []
+        reader = threading.Thread(target=lambda: got.append(proc.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(10)
+        proc.stdin.close()
+        proc.wait(30)
+        proc.stdout.close()
+        self.assertEqual(got, [b"1\r\n"])
 
     def test_arguments_are_checked(self):
         store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")

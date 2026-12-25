@@ -28,7 +28,7 @@ class Bridge:
     def __init__(self, exe: Path = BRIDGE_EXE, *args: str):
         if not exe.exists():
             raise BridgeError(f"{exe} is missing; run windows\\build.ps1 first")
-        self._proc = subprocess.Popen([str(exe), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", errors="replace",
+        self._proc = subprocess.Popen([str(exe), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
                                       creationflags=CREATE_NO_WINDOW)
         self._ids = itertools.count(1)
         self._replies: queue.Queue = queue.Queue()

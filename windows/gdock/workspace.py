@@ -145,8 +145,10 @@ class Workspace:
 
     def all_files(self) -> list[str]:
         try:
+            # Never the inherited input: inside the MCP server that is the host's pipe, which our main thread is reading.
+            # A child that touches it hangs until the host sends its next message, often only when it gives up waiting.
             out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=self.root, capture_output=True,
-                                 timeout=30, creationflags=CREATE_NO_WINDOW)
+                                 stdin=subprocess.DEVNULL, timeout=15, creationflags=CREATE_NO_WINDOW)
             if out.returncode == 0:
                 names = [n for n in out.stdout.decode("utf-8", "replace").split("\0") if n]
                 return sorted(n for n in names if not n.startswith(TASK_ROOT + "/") and (self.root / n).is_file())
@@ -418,7 +420,7 @@ class Workspace:
         finally:
             if proc.poll() is None:
                 with contextlib.suppress(subprocess.TimeoutExpired):
-                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=15)
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, timeout=15)
                     proc.wait(10)
         with open(log, "rb") as fh:
             fh.seek(max(0, os.path.getsize(log) - 1_000_000))

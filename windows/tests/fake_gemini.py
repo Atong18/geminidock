@@ -33,6 +33,15 @@ class FakeGemini:
         self.die_parked = 0
         self.down = 0
         self.closed = 0
+        self.model = "Carbon"
+        self.models = {"Hydrogen": True, "Neon": True, "Carbon": True}  # name -> True, False (greyed out) or "upsell"
+        self.picker = False
+        self.thinking = None  # None: no thinking levels; else "低", "中" or "高"
+        self.levels_open = False
+        self.offer = False
+        self.dialog_buttons = []  # names of buttons in `dialog`
+        self.answer_given = None
+        self.flashed = 0
         self.map = {}
 
     def bridge(self):
@@ -89,6 +98,21 @@ class FakeGemini:
                 else:
                     for line in filter(str.strip, part.split("\n")):
                         add("text", line)
+        add("button", f"打开模式选择器，当前模式为“{self.model}{' ' + self.thinking if self.thinking else ''}”", "picker")
+        if self.picker:
+            for name, usable in self.models.items():
+                if usable == "missing":
+                    continue
+                add("radio", ("已选中 " if name == self.model else "") + f"4 {name}", ("model", name), selected=name == self.model, **({} if usable else {"disabled": True}))
+            if self.thinking:
+                add("menuitem", "思考等级", "levels", expand=int(self.levels_open))
+                for level in ("低", "中", "高") if self.levels_open else ():
+                    add("radio", f"{level} 说明", ("level", level), selected=level == self.thinking)
+        if self.offer:
+            add("group", "Unlock", cls="mat-mdc-dialog-container upsell-sheet")
+            add("text", "Unlock 4 Carbon")
+            add("button", "Upgrade", "upgrade")
+            add("button", "Not now", "not-now")
         add("edit", "为 Gemini 输入提示", "edit", cls="ql-editor" + ("" if self.draft else " ql-blank"), value=self.draft or "描述任务\n")
         if self.draft and not busy:
             add("button", "发送", "send")
@@ -100,6 +124,8 @@ class FakeGemini:
         if self.dialog:
             add("group", cls="mat-mdc-dialog-container")
             add("text", self.dialog)
+            for name in self.dialog_buttons:
+                add("button", name, ("dialog", name))
         return out
 
 
@@ -131,6 +157,9 @@ class FakeBridge:
                 page.parked += 1
                 page.at_edge = True
                 return {"parked": True, "record": {"hwnd": 7, "x": 5, "y": 6, "minimized": False, "topmost": False, "above": 0}}
+            if cmd == "flash":
+                page.flashed += 1
+                return {}
             if cmd == "close":
                 page.closed += 1
                 return {"closed": True}
@@ -149,6 +178,23 @@ class FakeBridge:
                 page.press_send()
             elif action == "new":
                 page.current, page.mode = None, "chat"
+            elif action == "picker":
+                page.picker = not page.picker
+            elif isinstance(action, tuple) and action[0] == "model":
+                if page.models[action[1]] == "upsell":
+                    page.offer, page.picker = True, False
+                else:
+                    page.model, page.picker = action[1], False
+            elif action == "levels":
+                page.levels_open = True
+            elif isinstance(action, tuple) and action[0] == "level":
+                page.thinking, page.picker, page.levels_open = action[1], False, False
+            elif isinstance(action, tuple) and action[0] == "dialog":
+                page.dialog, page.dialog_buttons, page.answer_given = "", [], action[1]
+            elif action == "not-now":
+                page.offer = False
+            elif action == "upgrade":
+                raise AssertionError("never upgrade")
             elif action == "sidebar":
                 page.sidebar = True
             elif action == "stop":

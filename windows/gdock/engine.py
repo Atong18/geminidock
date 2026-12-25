@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from . import accounts
 from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
+from . import gemini
 from .gemini import Driver
 from .protocol import Answer, marker, next_message, parse_answer
 from .store import AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, Store, nothing_sent, open_choice
@@ -22,7 +24,7 @@ from .workspace import Workspace, write_file
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
 
-MAX_PARALLEL = max(1, int(os.environ.get("GEMINIDOCK_PARALLEL", "2")))
+MAX_PARALLEL = max(1, int(os.environ.get("GEMINIDOCK_PARALLEL", "1")))  # more means switching conversations in one window
 PROMPT_BUDGET = int(os.environ.get("GEMINIDOCK_PROMPT_CHARS", "100000"))
 CHECK_TIMEOUT = 900.0
 MAX_REVISIONS = 3  # answers sent back because a change did not apply or a check failed
@@ -33,6 +35,19 @@ MAX_WINDOW_FAILURES = 6
 MAX_WINDOW_FAILURES_AUTO = 3  # before a task that may go to any account tries the next one
 MAX_RESPAWNS = 5
 HUMAN_WAIT = 2 * 3600.0
+LABELS = {"pass": "通过", "fail": "失败", "known": "没有新增失败，这些在任务开始前就失败"}
+
+
+_FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+)|^(?:FAIL|ERROR): (.+?)\s*$", re.M)  # pytest's summary, unittest's headers
+
+
+def failing_tests(output: str) -> set[str]:
+    return {a or b for a, b in _FAILED_TEST.findall(output)}
+
+
+def test_name(test_id: str) -> str:
+    """`tests/x.py::Cls::test_a` and `test_a (x.Cls.test_a)` both give `test_a`."""
+    return test_id.split("::")[-1].split(" ")[0]
 
 
 class Finished(Exception):
@@ -245,8 +260,34 @@ class Worker:
 
     # ---- send --------------------------------------------------------------------------
 
+    def _baseline(self, task: dict) -> None:
+        """Run the acceptance checks once on the untouched project, so failures that were there before are not blamed on Gemini.
+
+        Gemini is told about them in its first message, and may fix them if that is the task.
+        """
+        opts = task["options"]
+        checks = opts.get("checks") or []
+        if not checks or not opts.get("apply", True) or "baseline" in opts or task["round"] != 1 or task["sending"] or task["conv_id"] or self.ws.touched():
+            return
+        base = {}
+        for command in checks:
+            self.say(f"发送前先在原样的项目上跑一遍验收命令：{command}")
+            ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
+            if self.task()["cancel"]:
+                return
+            base[command] = {"ok": ok, "failed": sorted(failing_tests(output))}
+        broken = [f"- `{c}`" + (": " + ", ".join(b["failed"][:30]) if b["failed"] else " (fails, no test names found)") for c, b in base.items() if not b["ok"]]
+        prompt = self.prompt(task)
+        if broken and "# Already failing" not in prompt.read_text("utf-8"):
+            write_file(prompt, (prompt.read_text("utf-8") + "\n\n# Already failing before your changes\nThese acceptance checks fail on the project as it is now. "
+                                "Unless the task is about them, leave them alone and mention them in the report; only new failures are sent back to you.\n"
+                                + "\n".join(broken) + "\n").encode("utf-8"))
+        self.set(options={**self.task()["options"], "baseline": base})
+
     def _send(self, task: dict) -> None:
         n = task["round"]
+        self._baseline(task)
+        task = self.task()
         text = self.prompt(task).read_text("utf-8")
         with self.driver.session() as ui:
             if task["sending"]:
@@ -281,14 +322,18 @@ class Worker:
                     self._sent(n, task["conv_id"])
                     return
             else:
+                if first and accounts.view(self.store).managed and ui.ready().account != account:
+                    self._confirm_account(ui, task)  # before anything on the page is changed
                 page = ui.start_conversation(task["mode"])
-                if first and accounts.view(self.store).managed and page.account != account:
-                    self._confirm_account(ui, task)
                 ui.check_account(page, account)
                 account = account or page.account
                 self.set(account=account)
                 accounts.recovered(self.store, task["surface"], task_mode=task["mode"] == "task")
-            self.say(f"正在发送第 {n} 轮")
+            known = accounts.view(self.store).rows.get(task["surface"], {})
+            model, locked = ui.use_model([m for m in gemini.MODELS if m not in known.get("locked", [])])
+            if locked or model != known.get("model"):
+                accounts.remember(self.store, task["surface"], model=model, locked=sorted({*known.get("locked", []), *locked}))
+            self.say(f"正在发送第 {n} 轮" + (f"（{model}）" if model else ""))
             self.count("send_lookups", reset=True)
             try:
                 # `sending` is recorded right before the click: a crash from there on means "look first".
@@ -387,15 +432,17 @@ class Worker:
         results = []
         if checks and opts.get("apply", True):
             failed = []
+            brief = (self.dir / "brief.md").read_text("utf-8") if (self.dir / "brief.md").exists() else ""
             for command in checks:
                 self.say(f"运行验收命令：{command}")
                 ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
                 if self.task()["cancel"]:
                     return
-                results.append((command, ok, output))
-                if not ok:
+                status = "pass" if ok else self._judge(opts.get("baseline", {}).get(command), output, brief)
+                results.append((command, status, output))
+                if status == "fail":
                     failed.append(f"$ {command}\n{output}")
-            self.file(n, "checks.txt").write_text("\n\n".join(f"[{'通过' if ok else '失败'}] {c}\n{o}" for c, ok, o in results), "utf-8")
+            self.file(n, "checks.txt").write_text("\n\n".join(f"[{LABELS[s]}] {c}\n{o}" for c, s, o in results), "utf-8")
             if failed:
                 if ans.status == "blocked":
                     raise Finished("blocked", self._report(ans, results))
@@ -408,6 +455,17 @@ class Worker:
             self._send_back("Your answer contained no changes and no report. Send the finished work, with the @@report block.")
             return
         raise Finished({"partial": "partial", "blocked": "blocked"}.get(ans.status, "done"), self._report(ans, results))
+
+    @staticmethod
+    def _judge(base: dict | None, output: str, brief: str) -> str:
+        """A failing check: 'known' if it failed before the task too, and only through tests that can be named and that the
+        brief, its checks included, does not mention; else 'fail'. Making that check pass may well be the task."""
+        now = failing_tests(output)
+        if not base or base["ok"] or not now or not now <= set(base["failed"]):
+            return "fail"
+        brief = brief.replace("\\", "/")
+        named = lambda t: test_name(t) in brief or t.split("::")[0] in brief  # noqa: E731
+        return "fail" if any(named(t) for t in now) else "known"
 
     def _save_proposal(self, ans: Answer) -> None:
         out = self.dir / "proposed"
@@ -432,11 +490,11 @@ class Worker:
 
     # ---- end ---------------------------------------------------------------------------
 
-    def _report(self, ans: Answer, results: list[tuple[str, bool, str]]) -> str:
+    def _report(self, ans: Answer, results: list[tuple[str, str, str]]) -> str:
         parts = [ans.report or ans.prose or "（Gemini 没有写报告）"]
         if results:
-            parts.append("## 本地验收\n" + "\n".join(f"- {'通过' if ok else '失败'}：`{c}`" for c, ok, _ in results))
-            parts += [f"`{c}` 输出：\n````text\n{out[-2000:]}\n````" for c, ok, out in results if not ok]
+            parts.append("## 本地验收\n" + "\n".join(f"- {LABELS[s]}：`{c}`" + (f"（{'、'.join(sorted(failing_tests(o)))}）" if s == "known" else "") for c, s, o in results))
+            parts += [f"`{c}` 输出：\n````text\n{out[-2000:]}\n````" for c, s, out in results if s == "fail"]
         return "\n\n".join(parts)
 
     def _stop_generation(self, task: dict) -> None:

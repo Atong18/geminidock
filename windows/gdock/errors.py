@@ -41,6 +41,14 @@ class AccountChanged(GdockError):
     """The account that was chosen for a task may not be used any more: someone else signed in, or it was switched off."""
 
 
+class NoModel(AccountBlocked):
+    """None of the required models can be chosen on this account."""
+
+    def __init__(self, text: str, locked: list[str] | None = None):
+        super().__init__(text)
+        self.locked = locked or []
+
+
 class NoTaskMode(AccountBlocked):
     """The account works, but only for mode=chat."""
 

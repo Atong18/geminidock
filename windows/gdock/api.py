@@ -66,7 +66,7 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
 
     same = [os.path.normcase(str(root)), render_brief(brief), mode, apply, _same(root, files), _same(root, allow), checks]
     key = hashlib.sha256(repr(same).encode()).hexdigest()
-    task_id = time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    task_id = time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     task_dir = root / TASK_ROOT / task_id
     duplicate = next((t for t in store.recent(200, active_only=True) if t["key"] == key), None)
     created = False
@@ -102,9 +102,12 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
 
 def _choose(store: Store, surface: str, mode: str, warnings: list[str]) -> tuple[str, bool]:
     """Where a new task goes. Second value: the worker picks the account when the task's turn comes."""
-    if surface != AUTO:
-        return surface, False
     known, fallback = accounts.view(store), gemini.check_surface(AUTO)
+    if surface != AUTO:
+        plan = known.rows.get(surface, {}).get("plan")
+        if plan is not None and accounts.rank(plan) == 0 and not accounts.ALLOW_FREE:
+            raise GdockError(f"{surface} 是免费账号（或没读到套餐），已禁止使用。请换一个付费账号")
+        return surface, False
     if not known.managed:
         if known.barred(fallback):
             raise GdockError("有账号被停用，但账号还没扫描完。先用 accounts 扫描完，或者用 surface 点名一个账号")

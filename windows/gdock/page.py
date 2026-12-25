@@ -22,11 +22,20 @@ SEND = _names("发送", "Send message", "Send", "提交", "Submit", "傳送", "�
 STOP = _names("停止回答", "停止生成", "停止", "Stop response", "Stop generating", "Stop", "停止回覆", "停止產生")
 OPEN_SIDEBAR = _names("打开边栏", "Open sidebar", "Main menu", "Expand menu", "主菜单", "開啟側欄", "主選單")
 CLOSE_SIDEBAR = _names("关闭边栏", "Close sidebar", "關閉側欄")
+NOT_NOW = _names("Not now", "No thanks", "暂时不要", "以后再说", "不用了", "稍后", "暫時不要", "以後再說")
+# Buttons that turn an offer or an introduction down and leave everything as it was.
+DECLINE = _names("Not now", "No thanks", "Maybe later", "Skip", "暂时不要", "以后再说", "不用了", "稍后", "跳过", "暫時不要", "以後再說",
+                 "不关联内容应用，直接使用", "Continue without connecting apps", "Use without connecting apps")
+# The one-time consent before Task mode: only the person may agree to that.
+CONSENT = re.compile(r"Hand off tasks to Gemini|Works on your behalf|把任务交给 Gemini|代表你执行|代你执行", re.I)
+WELCOME = re.compile(r"^Let.s get started|^开始使用 Gemini|^欢迎使用", re.I)
+THINKING = re.compile(r"^(思考等级|思考等級|思考程度|Thinking level)", re.I)
 SIGN_IN = _names("登录", "Sign in", "登入")
 
 _CONV = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([0-9a-f]{8,})")
 _MARK = re.compile(r"\[GDOCK task=(\S+) round=(\d+)\]")
 _ACCOUNT = re.compile(r"^Google (?:[账帐][号户]|帳[號戶]|Account)\s*[：:].*?\(([^()\s]+@[^()\s]+)\)(.*)", re.S)
+MODEL_WORDS = re.compile(r"hydrogen|neon|carbon|氢|霓虹|碳", re.I)
 _MODEL = re.compile(r"(?:mode picker, currently|模式选择器，当前(?:模式|设置)为|模式挑選器，目前(?:模式|設定)為)(.+)", re.I)
 _LIMIT = re.compile(r"(已达到.{0,20}(上限|限额)|用量.{0,8}(已用完|达到上限)|reached your .{0,40}limit|limit resets|try again (later|after|at) )", re.I)
 
@@ -51,6 +60,14 @@ class Page:
     account_label: str = ""  # masked, for messages
     plan: str = ""  # "Ultra", "Pro", "Plus", "Free"; only the sidebar shows it
     model: str = ""  # what the model picker is set to
+    model_button: int | None = None
+    model_options: list[tuple[int, str, bool, bool]] = field(default_factory=list)  # open picker: (element, name, selected, usable)
+    thinking_button: int | None = None  # "Thinking level" in the open picker
+    thinking_options: list[tuple[int, str, bool, bool]] = field(default_factory=list)  # lowest first
+    upsell: int | None = None  # the "Not now" button of an offer to upgrade
+    decline: int | None = None  # the button that dismisses an offer or introduction in a dialog
+    consent: bool = False  # the dialog asks the person to agree to Task mode
+    consent_buttons: list[tuple[int, str]] = field(default_factory=list)
     mode: str = ""
     generating: bool = False
     signed_out: bool = False
@@ -105,7 +122,7 @@ def read_page(items: list[dict]) -> Page:
     dialog_until = None
     dialog: list[str] = []
 
-    status_line, member, overlay = "", False, False
+    status_line, member, overlay, thinking, in_upsell = "", False, False, False, False
     for o in items:
         kind, name, cls = o["type"], o.get("name", ""), o.get("cls", "")
         if "processing-state" in cls:
@@ -139,8 +156,15 @@ def read_page(items: list[dict]) -> Page:
         overlay = overlay or "mat-drawer-over" in cls
         if "mat-mdc-dialog" in cls or "mdc-dialog__surface" in cls:
             dialog_until = True
+        in_upsell = in_upsell or "upsell" in cls
+        if in_upsell and kind == "button" and label in NOT_NOW:
+            page.upsell = i
         if dialog_until and kind in ("text", "button") and name.strip() and "ql-" not in cls:
             dialog.append(name.strip())
+            if kind == "button":
+                page.consent_buttons.append((i, name.strip()))
+            if kind == "button" and (label in DECLINE or (label in _names("Close", "关闭", "關閉") and WELCOME.match(dialog[0]))):
+                page.decline = i
 
         if kind == "link":
             if label in NEW_CHAT:
@@ -154,6 +178,7 @@ def read_page(items: list[dict]) -> Page:
             m = _MODEL.search(name.strip())
             if m:
                 page.model = m.group(1).strip(' “”"「」')
+                page.model_button = i
             if label in NEW_CHAT and page.new_chat is None:
                 page.new_chat = i
             elif label in TASK and "segmented" in cls:
@@ -173,6 +198,12 @@ def read_page(items: list[dict]) -> Page:
                 page.covered_by = i
             elif label in OPEN_SIDEBAR and page.sidebar_button is None and "menu-btn" not in cls and o.get("expand", 0) == 0:
                 page.sidebar_button = i
+        elif kind == "menuitem" and THINKING.match(name.strip()):
+            page.thinking_button, thinking = i, True
+        elif kind == "radio" and MODEL_WORDS.search(name):
+            page.model_options.append((i, name.strip(), bool(o.get("selected")), usable))
+        elif kind == "radio" and thinking:
+            page.thinking_options.append((i, name.strip(), bool(o.get("selected")), usable))
         elif kind == "edit" and "ql-editor" in cls:
             page.editor = i
             page.draft = "" if "ql-blank" in cls else o.get("value", "").strip("\n")
@@ -203,7 +234,10 @@ def read_page(items: list[dict]) -> Page:
             elif name.strip():
                 current.segments.append(("text", name.strip()))
 
-    page.dialog = " / ".join(dialog)[:400]
+    page.consent = bool(CONSENT.search(" ".join(dialog)))
+    if page.consent:
+        page.decline = None  # "No thanks" here would refuse Task mode
+    page.dialog = "" if page.upsell is not None else " / ".join(dialog)[:400]  # an offer we brought up ourselves; it is dismissed
     if member and page.plan == "Free":
         page.plan = "Paid"
     if page.turns:
