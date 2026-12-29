@@ -2645,7 +2645,7 @@ class FolderTests(TaskCase):
 
     def setUp(self):
         super().setUp()
-        self.root = self.project()
+        self.root = Path(os.path.realpath(self.project()))  # written out, as tasks have it: TEMP may be a short name like RUNNER~1
         (self.root / "b.txt").write_text("mine", newline="\n")
         self.mounted, self.after_send = [self.root], [self.root]
         for name, value in (("available", lambda: True), ("covering", lambda project: next((m for m in self.mounted if m == Path(project) or m in Path(project).parents), None)),
