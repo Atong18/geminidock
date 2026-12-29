@@ -76,20 +76,30 @@ def as_file(message: str, task_id: str, round_no: int) -> tuple[str, str, str]:
     return head + typed, f"说明-{task_id}-{round_no}.md", body
 
 
-def folder_message(task_id: str, round_no: int, inside: str = "", file: str = "", title: str = "") -> str:
-    """What is typed in the desktop app. `inside`: where the project is, seen from the connected folder ('' if it is that folder)."""
-    at = f"{inside}/" if inside else ""
+def folder_message(task_id: str, round_no: int, inside: str = "", file: str = "", title: str = "", mount: str = "") -> str:
+    """What is typed in the desktop app. `inside`: where the project is, seen from the connected folder ('' if it is that folder).
+
+    With only the path inside it, Gemini did not always see that the connected folder, `mount`, is meant, and asked to search the computer.
+    """
+    at = (f"已关联的 {mount} 文件夹里的 " if mount else "") + f"{inside}/" if inside else ""
     where = f"项目在 {inside} 里，只改这个文件夹。" if inside else ""
     title = f"{title}：" if title else ""
     if round_no == 1:
-        return f"{title}先看 {at}.gemini-task/{task_id}/brief.md，按里面写的改这个项目。{where}改完把结果写到同一个文件夹的 report-1.md。"
-    return f"{title}再看一下 {at}.gemini-task/{task_id}/{file}，接着改。{where}改完把结果写到同一个文件夹的 report-{round_no}.md。"
+        return f"{title}先看{'' if mount and inside else ' '}{at}.gemini-task/{task_id}/brief.md，按里面写的改这个项目。{where}改完把结果写到同一个文件夹的 report-1.md。"
+    return f"{title}再看一下{'' if mount and inside else ' '}{at}.gemini-task/{task_id}/{file}，接着改。{where}改完把结果写到同一个文件夹的 report-{round_no}.md。"
 
 
-def folder_file(body: str, round_no: int, apply: bool = True, files: list[str] | None = None) -> str:
+def folder_file(body: str, round_no: int, apply: bool = True, files: list[str] | None = None, note: str = "") -> str:
     """The content of the brief, or of what comes after it, for a Gemini that works in the folder."""
     look = "## 相关文件\n" + "\n".join(f"- {f}" for f in files) + "\n\n" if files else ""
-    return body.strip() + "\n\n" + look + delivery(round_no, apply)
+    return body.strip() + "\n\n" + look + (note.strip() + "\n\n" if note else "") + delivery(round_no, apply)
+
+
+def copy_note(project: str, left: list[str]) -> str:
+    """Added to the brief if Gemini works on a copy of the project."""
+    some = left[:30] + ([f"……共 {len(left)} 个"] if len(left) > 30 else [])
+    return (f"## 项目在哪\n你看到的是 `{project}` 的一份工作副本，上面写到那个路径时，指的就是 `.gemini-task` 所在的这个文件夹。做完以后，本地会把你的改动带回原项目。"
+            + ("\n\n这些文件没有放进来（密钥类，或者太大），需要的话在结果里说：\n" + "\n".join(f"- {f}" for f in some) if some else ""))
 
 
 def delivery(round_no: int, apply: bool = True) -> str:

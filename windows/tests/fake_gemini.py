@@ -30,6 +30,8 @@ class FakeGemini:
         self.fail_after_send = 0
         self.stuck = 0  # how many more messages stay on the page without Gemini opening a conversation for them
         self.pending = ""  # such a message
+        self.names, self.naming, self.actions = None, None, False  # names of conversations, if they have a menu; the text in "Rename this chat"; is the menu open
+        self.steps, self.stopped = False, 0  # does it show a new step at every look; how often "stop" was pressed
         self.lost = False  # does a conversation without an answer disappear when the page is loaded anew
         self.lose_clicks = 0
         self.on_fill = None  # called once, right after the input box was filled
@@ -47,7 +49,7 @@ class FakeGemini:
         self.levels_open = False
         self.offer = False
         self.plan, self.upgrade = "", False  # what follows the account's name, and whether there is an "Upgrade" button
-        self.folders, self.folder_menu, self.chosen = [], False, None  # connected folders, is their menu open, the one for this task
+        self.folders, self.folder_menu, self.chosen = [], False, []  # connected folders, is their list open, those for this task
         self.dialog_buttons = []  # names of buttons in `dialog`
         self.answer_given = None
         self.flashed = 0
@@ -103,6 +105,8 @@ class FakeGemini:
             if left > 0:
                 busy = True
                 turn[2] -= 1
+                if self.steps:
+                    add("text", f"step {left}")
                 continue
             for part in re.split(r"(?ms)^(`{4,}text\n.*?\n`{4,})$", reply or "(stopped)"):
                 m = re.match(r"(?s)`{4,}text\n(.*)\n`{4,}$", part)
@@ -129,6 +133,18 @@ class FakeGemini:
             add("text", "Unlock 4 Carbon")
             add("button", "Upgrade", "upgrade")
             add("button", "Not now", "not-now")
+        if self.naming is not None:
+            out, self.map = out[:1], {0: None}
+            add("window", "Rename this chat", cls="mat-mdc-dialog-container mdc-dialog")
+            add("text", "Rename this chat", cls="mat-mdc-dialog-title")
+            add("edit", "Rename this chat", "name", cls="native-input", value=self.naming)
+            add("button", "Cancel", "cancel-name")
+            add("button", "Rename", "save-name", **({"disabled": True} if self.naming in ("", self.names.get(self.current, "")) else {}))
+            return out
+        if self.names is not None and self.current:
+            add("button", "Open menu for conversation actions.", "actions", expand=int(self.actions))
+            for entry in ("Pin", "Rename", "Delete") if self.actions else ():
+                add("menuitem", entry, ("entry", entry))
         if self.offer == "covering":  # as of 28 December 2026: nothing says "upsell", and the page behind it is gone
             out, self.map = out[:1], {0: None}
             add("group", cls="mat-mdc-dialog-container mdc-dialog cdk-dialog-container mdc-dialog--open")
@@ -146,13 +162,14 @@ class FakeGemini:
             add("button", "对话", ("mode", "chat"), cls="gem-segmented-button-action", toggle=int(self.mode == "chat"))
             add("button", "任务", ("mode", "task"), cls="gem-segmented-button-action", toggle=int(self.mode == "task"))
             if self.mode == "task" and self.folders:
-                add("button", "文件夹", "folders", expand=int(self.folder_menu))
+                names = [f.replace("/", "\\").split("\\")[-1] for f in self.chosen]
+                add("button", names[0] if names else "文件夹", "folders", expand=int(self.folder_menu), cls="folder-chip" + (" has-selection" if names else ""))
+                if names:
+                    add("button", "移除附加的文件夹", "clear-folders", cls="clear-folder-button ng-star-inserted")
                 for f in self.folders if self.folder_menu else ():
-                    add("menuitem", f, ("chosen", f))
+                    add("listitem", f"{f.split(chr(92))[-1]} {f}", ("chosen", f), selected=f in self.chosen, cls="folder-menu-item ng-star-inserted")
                 if self.folder_menu:
-                    add("menuitem", "添加新文件夹", "never")
-            if self.chosen:
-                add("button", f"移除 {self.chosen}")
+                    add("button", "添加新文件夹", "never", cls="add-folder-item")
         if self.dialog:
             add("group", cls="mat-mdc-dialog-container")
             add("text", self.dialog)
@@ -372,6 +389,9 @@ class FakeBridge:
                 assert a["x"] == 5
                 page.at_edge = False
                 return {}
+            if cmd == "set_value" and page.map.get(a["i"]) == "name":
+                page.naming = a["text"]
+                return {}
             if cmd == "set_value":
                 page.draft = a["text"]
                 if page.on_fill and a["text"]:
@@ -402,13 +422,25 @@ class FakeBridge:
                 raise AssertionError("never upgrade")
             elif action == "sidebar":
                 page.sidebar = True
+            elif action == "actions":
+                page.actions = cmd != "collapse"
+            elif isinstance(action, tuple) and action[0] == "entry":
+                assert action[1] == "Rename", action[1]
+                page.actions, page.naming = False, page.names.get(page.current, "")
+            elif action == "save-name":
+                page.names[page.current], page.naming = page.naming, None
+            elif action == "cancel-name":
+                page.naming = None
             elif action == "folders":
                 page.folder_menu = not page.folder_menu
             elif action == "never":
                 raise AssertionError("connecting a folder is up to the person")
             elif isinstance(action, tuple) and action[0] == "chosen":
-                page.chosen, page.folder_menu = action[1], False
+                page.chosen, page.folder_menu = [*page.chosen, action[1]], False
+            elif action == "clear-folders":
+                page.chosen = []
             elif action == "stop" and not page.pending:
+                page.stopped += 1
                 page.conversations[page.current][-1][2] = 0
             elif isinstance(action, tuple) and action[0] == "open":
                 page.current = action[1]

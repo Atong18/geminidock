@@ -134,6 +134,8 @@ def _choose(store: Store, surface: str, mode: str, warnings: list[str], models: 
         if known.barred(fallback):
             raise GdockError("有账号被停用，但账号还没扫描完。先用 accounts 扫描完，或者用 surface 点名一个账号")
         return fallback, False
+    if not known.choices(mode, models=models) and accounts.look_again(store):
+        known = accounts.view(store)
     if not known.choices(mode, models=models):
         raise GdockError("没有能接这个任务的账号：" + "；".join(f"{s} {known.why_not(s, mode, models) or known.passed_over(s)}" for s in known.names) + "。处理好后用 accounts 重新扫描（rescan），或者用 surface 点名一个账号")
     new = known.unscanned()
@@ -180,7 +182,7 @@ def _reopen(store: Store, task: dict, opts: dict, ws: Workspace, body: str, file
     prompt = Path(task["task_dir"]) / f"round-{n}.prompt.{own}.md"
     if engine.in_folder(task):
         (prompt.parent / f"round-{n}-{own}.md").write_text(folder_file(body, n, opts.get("apply", True), files), "utf-8")
-        prompt.write_text(folder_message(task_id, n, opts.get("inside", ""), f"round-{n}-{own}.md", opts.get("title", "")), "utf-8")
+        prompt.write_text(folder_message(task_id, n, opts.get("inside", ""), f"round-{n}-{own}.md", opts.get("title", ""), opts.get("mount", "")), "utf-8")
     else:
         prompt.write_text(next_message(task_id, n, body, opts.get("title", "")), "utf-8")
     opts["prompts"] = {**opts.get("prompts", {}), str(n): prompt.name}
@@ -271,8 +273,9 @@ def cancel(store: Store, task_id: str) -> dict:
     if store.take_lease(task_id, me):  # it has no living worker, which may have died while writing files
         ws = Workspace(Path(task["dir"]), Path(task["task_dir"]), task["options"].get("allow"))
         left = ws.abandon()
-        engine.settle(ws, task_id)
-        shutil.rmtree(engine.before(task_id), ignore_errors=True)
+        if not engine.desk(task):
+            engine.settle(ws, task)
+        engine.clear(task)
         store.update(task_id, me, state="cancelled", owner="", finished=time.time(), message="已取消" + (f"，这些文件没能恢复，请检查：{'、'.join(left)}" if left else ""))
     else:
         end = time.monotonic() + 20

@@ -29,14 +29,13 @@ NOT_NOW = _names("Not now", "No thanks", "暂时不要", "以后再说", "不用
 # Buttons that turn an offer or an introduction down and leave everything as it was.
 DECLINE = _names("Not now", "No thanks", "Maybe later", "Skip", "暂时不要", "以后再说", "不用了", "稍后", "跳过", "暫時不要", "以後再說",
                  "不关联内容应用，直接使用", "Continue without connecting apps", "Use without connecting apps")
-RENAME_DIALOG = re.compile(r"^(?:Rename (?:chat|conversation)|重命名(?:对话|会话|聊天)|重新命名)", re.I)
+RENAME_DIALOG = re.compile(r"^(?:Rename (?:this )?(?:chat|conversation)|重命名(?:此|这个)?(?:对话|会话|聊天)|重新命名)", re.I)
 CONVERSATION_MENU = re.compile(r"^(?:Open menu for conversation actions|打开(?:对话|会话|聊天)操作菜单|開啟對話動作選單)", re.I)
 UPGRADE = re.compile(r"^(?:upgrade|升级|升級)", re.I)
 # The one-time consent before Task mode: only the person may agree to that.
 CONSENT = re.compile(r"Hand off tasks to Gemini|Works on your behalf|把任务交给 Gemini|代表你执行|代你执行", re.I)
 WELCOME = re.compile(r"^Let.s get started|^开始使用 Gemini|^欢迎使用", re.I)
 THINKING = re.compile(r"^(思考等级|思考等級|思考程度|Thinking level)", re.I)
-FOLDER = _names("Folder", "Folders", "Add folder", "Add folders", "文件夹", "添加文件夹", "資料夾", "新增資料夾")
 SIGN_IN = _names("登录", "Sign in", "登入")
 
 # The new layout names the group around every message: "You", "Gemini", "You (turn 2)".
@@ -106,9 +105,10 @@ class Page:
     new_chat: int | None = None
     task_button: int | None = None
     chat_button: int | None = None
-    folder_button: int | None = None  # desktop app, Task mode: opens the list of connected folders
-    folders_chosen: list[str] = field(default_factory=list)  # names on the "Remove …" buttons in the input box
-    menu: list[tuple[int, str]] = field(default_factory=list)  # entries of whatever menu is open
+    folder_button: int | None = None  # desktop app, Task mode: opens the list of connected folders, and shows what is chosen
+    folder_chosen: bool = False
+    folder_clear: int | None = None  # "Remove attached folders"
+    folder_items: list[tuple[int, str, bool]] = field(default_factory=list)  # the open list: (element, "name path", chosen)
     sidebar_button: int | None = None
     sidebar_open: bool = False
     sidebar_scroller: int | None = None
@@ -118,6 +118,7 @@ class Page:
     selected_conversations: set[str] = field(default_factory=set)
     turns: list[Turn] = field(default_factory=list)
     foreign_turn_last: bool = False
+    progress: list[str] = field(default_factory=list)  # everything said since the last message, the steps of a task included
     dialog: str = ""
     limit: str = ""
 
@@ -251,6 +252,10 @@ def read_page(items: list[dict]) -> Page:
         label = name.strip().casefold()
         i = o["i"]
         usable = not o.get("disabled")
+        if "screen-reader-user-query-label" in cls or island and kind == "group" and _YOU.match(name.strip()):
+            page.progress = []
+        elif kind in ("text", "button") and name.strip():
+            page.progress.append(name.strip())
 
         if kind == "document":
             value = o.get("value", "")
@@ -328,6 +333,10 @@ def read_page(items: list[dict]) -> Page:
                     page.decline = i
                     decline_in_upsell = in_upsell_here
 
+        if kind in ("window", "dialog") and RENAME_DIALOG.match(name.strip()):
+            renaming = True
+        elif renaming and kind == "button" and label in ("cancel", "取消"):
+            page.rename_cancel = i
         if kind == "link":
             if label in NEW_CHAT:
                 page.new_chat = i
@@ -341,16 +350,15 @@ def read_page(items: list[dict]) -> Page:
                     page.selected_conversations.add(cid)
         if kind in ("link", "button") and label in SIGN_IN and "menu" not in cls:
             page.signed_out = True
-        if kind in ("menuitem", "checkbox", "radio") and name.strip():
-            page.menu.append((i, name.strip()))
+        if "folder-menu-item" in cls and name.strip():
+            page.folder_items.append((i, name.strip(), bool(o.get("selected"))))
         if kind == "button":
-            if label in FOLDER:
-                page.folder_button = i
+            if "folder-chip" in cls:
+                page.folder_button, page.folder_chosen = i, "has-selection" in cls
+            elif "clear-folder-button" in cls:
+                page.folder_clear = i
             if CONVERSATION_MENU.match(name.strip()):
                 page.conversation_menu = i
-            chosen = re.match(r"(?:remove|移除|取消选择|取消選取)\s*(?:folder|文件夹|資料夾)?\s*[“\"「]?(.+?)[”\"」]?$", name.strip(), re.I)
-            if chosen:
-                page.folders_chosen.append(chosen.group(1))
             page.upgrade = page.upgrade or bool(UPGRADE.match(name.strip()))
             found_model = _extract_model(name)
             if found_model:
@@ -418,10 +426,6 @@ def read_page(items: list[dict]) -> Page:
                 page.anchor = i
             elif kind == "button" and not o.get("aid", "").startswith("view_") and "CaptionButton" not in cls:  # not one of the browser's own
                 any_button = i
-            if kind in ("window", "dialog") and RENAME_DIALOG.match(name.strip()):
-                renaming = True
-            elif renaming and kind == "button" and label in ("cancel", "取消"):
-                page.rename_cancel = i
             if kind == "group" and _YOU.match(name.strip()):
                 current, in_reply, asking, answered, code_next, code_box = None, False, True, False, False, None
                 page.foreign_turn_last = True
@@ -500,6 +504,8 @@ def read_page(items: list[dict]) -> Page:
         page.dialog = " / ".join(non_upsell_dialog)[:400]
     else:
         page.dialog = " / ".join(dialog)[:400]
+    if page.rename_cancel is not None:  # we opened that one; there is nothing in it for the person to decide
+        page.dialog, page.decline = "", None
     if member and page.plan == "Free":
         page.plan = "Paid"
     page.sidebar_scroller, page.sidebar_scroll_pct = _pick_sidebar_scroller(scrollables, sidebar_rects, conv_rects)

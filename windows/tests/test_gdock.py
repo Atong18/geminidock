@@ -1,9 +1,12 @@
 import atexit
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -479,6 +482,34 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(((self.root / "a.py").read_bytes(), (self.root / "N.txt").read_bytes()), (b"1\n2\n", b"y\n"))
         self.assertEqual(ws.revert(), ["N.txt", "a.py"])
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".gemini-task", "a.py"])
+
+    def test_a_project_that_the_repository_around_it_ignores(self):
+        """Seen on 29 December 2026: a project under an ignored tmp/ has no files for git, and changes in it went unnoticed."""
+        base = Path(tempfile.mkdtemp(prefix="gdock-ignored-"))
+        root = base / "tmp/p"
+        root.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(base)], check=True, stdin=subprocess.DEVNULL)
+        (base / ".gitignore").write_text("tmp/\n")
+        (root / "a.py").write_text("x = 1\n")
+        ws = Workspace(root, root / ".gemini-task/t")
+        self.assertEqual(ws.all_files(), ["a.py"])
+        ws.snapshot(base / "store")
+        (root / "new.md").write_text("new")
+        self.assertEqual(ws.collect(base / "store"), (["new.md"], []))
+
+    def test_a_large_project_lends_what_the_task_needs_first(self):
+        base = Path(tempfile.mkdtemp(prefix="gdock-lend-"))
+        root, desk, store_ = base / "p", base / "desk", base / "store"
+        root.mkdir()
+        for name, size in (("small.txt", 10), ("data.bin", 60), ("needed.txt", 50), ("huge.bin", 500)):
+            (root / name).write_bytes(b"x" * size)
+        ws = Workspace(root, base / "t")
+        with mock.patch.object(workspace, "MAX_LENT_BYTES", 100), mock.patch.object(workspace, "MAX_KEPT_BYTES", 400):
+            self.assertEqual(ws.lend(desk, store_, ["needed.txt"]), ["data.bin", "huge.bin"])
+            (root / "small.txt").unlink()
+            (root / "needed.txt").write_bytes(b"new")
+            self.assertEqual(ws.lend(desk, store_, ["needed.txt"]), ["huge.bin"])
+        self.assertEqual({p.name: p.stat().st_size for p in desk.iterdir()}, {"data.bin": 60, "needed.txt": 3})
 
     def test_linked_folder_follows_the_real_location(self):
         (self.root / "real").mkdir()
@@ -1462,6 +1493,7 @@ class EngineTests(TaskCase):
 
         with mock.patch.object(FakeGemini, "items", bare_picker_items), gemini.Driver("app", self.store, page.bridge).session() as ui:
             chosen, locked = ui.use_model(["Carbon"])
+            self.assertTrue(ui.high)
         self.assertEqual((chosen, locked, page.thinking), ("Carbon", [], "高"))
 
         page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
@@ -1482,7 +1514,19 @@ class EngineTests(TaskCase):
         page3.model, page3.models, page3.thinking = "Carbon", {"Hydrogen": True, "Neon": True, "Carbon": True}, None
         with mock.patch.object(gemini.Ui, "read", orig_read), gemini.Driver("app", self.store, page3.bridge).session() as ui:
             self.assertEqual(ui.use_model(["Carbon"]), ("Carbon", []))
+            self.assertFalse(ui.high)
         self.assertFalse(page3.picker)
+
+    def test_the_result_says_if_there_was_no_high_level(self):
+        """An update of the desktop app may take the thinking levels of Task mode away again."""
+        for level, said in (("低", False), (None, True)):
+            page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+            page.thinking = level
+            _, out = self.run_task(page)
+            log = "".join(x for _, x in self.store.events(out["task_id"], 50))
+            self.assertEqual((out["state"], "没能用高档" in out["result"], "没有高思考档" in log, page.thinking), ("done", said, said, level and "高"))
+        for name, high in (("Selected High Extra thorough", True), ("高 说明", True), ("Medium Balanced depth", False), ("Higher", False)):
+            self.assertEqual(bool(gemini._HIGH.match(name)), high, name)
 
     def test_reopen_cooldown_non_gemini_close_user_busy_and_scroll_lazy_load(self):
         cid = "00000000000000ff"
@@ -1967,7 +2011,7 @@ class AccountTests(TaskCase):
         self.assertEqual([self.claim(t) for t in tasks[:2]], ["web:Profile 1"] * 2)
         self.assertIn("已有 2 个任务", self.claim(tasks[2]))
         accounts.remember(self.store, "web:Profile 1", ready=False, problem="没登录")
-        with self.assertRaises(GdockError) as cm:
+        with self.assertRaises(GdockError) as cm, mock.patch.object(gemini.Driver, "signed_in", lambda d: _account("app")):
             self.add()
         self.assertIn("web:Profile 1 没登录", str(cm.exception))
         self.assertIn("app 设置成只用默认账号", str(cm.exception))
@@ -1986,7 +2030,13 @@ class AccountTests(TaskCase):
                 time.sleep(0.05)
         self.assertIn("没有能接这个任务的账号", self.store.get(out["task_id"])["message"])
         self.assertEqual((page.sent, other.sent, self.choices()), ([], [], []))
-        api.cancel(self.store, out["task_id"])
+        page.account, page.plan = "app@x.com", " Ultra"  # they switch back, and the waiting task goes on by itself
+        real = gemini.Driver
+        with mock.patch.object(engine, "LOOK_AGAIN", 0), mock.patch.object(gemini, "Driver", lambda surface, store: real(surface, store, page.bridge)), _short_waits():
+            page.answer = lambda m, c: f"{REPORT}\n{done(m)}"
+            self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+        self.assertEqual((len(page.sent), other.sent), (1, []))
+        accounts.remember(self.store, "app", **_signed_in("someone"))
         accounts.remember(self.store, "web:Profile 1", **_signed_in("app"))  # the chosen account shows up in the browser
         self.assertEqual(self.choices(), ["web:Profile 1"])
 
@@ -2649,7 +2699,7 @@ class FolderTests(TaskCase):
         (self.root / "b.txt").write_text("mine", newline="\n")
         self.mounted, self.after_send = [self.root], [self.root]
         for name, value in (("available", lambda: True), ("covering", lambda project: next((m for m in self.mounted if m == Path(project) or m in Path(project).parents), None)),
-                            ("attached", lambda conv_id: self.after_send)):
+                            ("attached", lambda conv_id: self.after_send), ("roomiest", lambda: self.mounted[0] if self.mounted else None)):
             p = mock.patch.object(folders, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -2663,7 +2713,8 @@ class FolderTests(TaskCase):
             steps.pop(0)(self.root / ".gemini-task" / task_id, n)
             return "好了"
         page = FakeGemini(answer)
-        page.folders = [self.root.name, "Other"]
+        page.folders = [str(self.root / "inner"), str(self.root), str(self.root.parent / "other" / self.root.name)]  # one inside it, one of the same name
+        page.chosen = [page.folders[0]]  # what was chosen last
         return page
 
     def edit(self, value, report="状态：完成\n改了 x"):
@@ -2675,7 +2726,7 @@ class FolderTests(TaskCase):
     def test_one_sentence_then_the_files_speak(self):
         page = self.gemini(self.edit(3), self.edit(2))
         _, out = self.run_task(page, root=self.root, checks=[PASS], allow=["a.py"])
-        self.assertEqual((out["state"], out["round"], page.mode, page.chosen), ("done", 2, "task", self.root.name))
+        self.assertEqual((out["state"], out["round"], page.mode, page.chosen), ("done", 2, "task", [str(self.root)]))
         for _, message in page.sent:
             self.assertLess(len(message), 200)
             self.assertNotRegex(message, r"GDOCK|@@|subagent|\n")
@@ -2710,23 +2761,57 @@ class FolderTests(TaskCase):
         self.assertIn("把 x 改成 5", (self.root / ".gemini-task" / file).read_text("utf-8"))
         self.assertEqual(len({cid for cid, _ in page.sent}), 1)
 
+    def test_what_was_done_before_stopping_halfway_can_be_reverted(self):
+        def half(folder, n):
+            (self.root / "b.txt").write_text("changed")
+        _, out = self.run_task(self.gemini(half, self.edit(2)), root=self.root)
+        self.assertEqual((out["state"], out["round"]), ("done", 2))
+        self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py", "b.txt"])
+
     def test_the_folder_has_to_be_connected_by_the_person(self):
         self.mounted = []
         page = self.gemini(self.edit(2))
         out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, surface="app", worker=self.start(page))
         waiting = _until_human(self.store, out["task_id"])
-        self.assertIn(f"选 {self.root}", waiting["message"])
+        self.assertIn("还没有关联任何文件夹", waiting["message"])
         self.assertEqual(page.sent, [])
         self.mounted = [self.root.parent]  # the folder above will do
-        page.folders = [self.root.parent.name]
+        page.folders, page.chosen = [str(self.root.parent)], [str(self.root.parent)]
         self.assertEqual(api.wait(self.store, out["task_id"], 40)["state"], "needs_human")
         self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
-        self.assertIn(f"先看 {self.root.name}/.gemini-task/", page.sent[0][1])
+        self.assertIn(f"先看已关联的 {self.root.parent.name} 文件夹里的 {self.root.name}/.gemini-task/", page.sent[0][1])
 
     def test_a_conversation_without_the_folder_is_reported(self):
         self.after_send = []
         _, out = self.run_task(self.gemini(lambda folder, n: None), root=self.root)
         self.assertEqual((out["state"], out["error"]), ("failed", "no_folder"))
+
+    def test_the_conversation_gets_its_name_here_too(self):
+        page = self.gemini(self.edit(2))
+        page.names = {f"{1:016x}": "Gemini 自己起的名字"}
+        _, out = self.run_task(page, root=self.root, title="改一个数")
+        self.assertEqual((out["state"], page.names, page.naming), ("done", {f"{1:016x}": "改一个数"}, None))
+        self.assertTrue(page.sent[0][1].startswith("改一个数：先看 .gemini-task/"))
+        page.naming = "half typ"  # a run was killed there: that is nothing the person has to confirm
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNotNone(ui.ready().editor)
+        self.assertIsNone(page.naming)
+
+    def test_a_long_task_that_shows_its_steps_is_left_to_work(self):
+        """Seen on 28 December 2026: such a task writes nothing but its steps for minutes, and all is well."""
+        page = self.gemini(self.edit(2))
+        page.busy_polls, page.steps = 60, True
+        with mock.patch.object(engine, "STALL", 0.4), mock.patch.object(gemini.Driver, "renew", side_effect=AssertionError("it was working")):
+            _, out = self.run_task(page, root=self.root)
+        self.assertEqual((out["state"], len(page.sent)), ("done", 1))
+
+    def test_a_refresh_does_not_stop_gemini(self):
+        page = self.gemini(self.edit(2))
+        page.busy_polls = 40
+        with mock.patch.object(engine, "STALL", 0.05), mock.patch.object(gemini.Ui, "stop", side_effect=AssertionError), _short_waits():
+            _, out = self.run_task(page, root=self.root)
+        self.assertEqual((out["state"], len(page.sent), page.stopped), ("done", 1, 0))
+        self.assertIn("刷新页面", "".join(x for _, x in self.store.events(out["task_id"], 50)))
 
     def test_a_cancelled_task_can_still_be_reverted(self):
         def work(folder, n):
@@ -2750,6 +2835,143 @@ class FolderTests(TaskCase):
         self.assertIn("x = 1", page.sent[0][1])
 
 
+class CopyTests(FolderTests):
+    """A project that is in no connected folder: Gemini gets a working copy in one that is, and nobody has to click anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.shared = Path(os.path.realpath(tempfile.mkdtemp(prefix="gdock-shared-")))
+        self.addCleanup(shutil.rmtree, self.shared, ignore_errors=True)
+        self.mounted = self.after_send = [self.shared]
+        self.desk = None
+
+    def gemini(self, *work):
+        """`work` is called with the working copy, the task's folder in it and the round."""
+        steps = list(work)
+
+        def answer(message, conversation):
+            task_id, n = whose(message)
+            self.desk = self.shared / re.search(r"(geminidock-work/\S+?)/\.gemini-task", message).group(1)
+            steps.pop(0)(self.desk, self.desk / ".gemini-task" / task_id, n)
+            return "好了"
+        page = FakeGemini(answer)
+        page.folders = [str(self.shared)]
+        return page
+
+    @staticmethod
+    def does(files, report="状态：完成\n做好了"):
+        def work(desk, box, n):
+            for rel, text in files.items():
+                (desk / rel).parent.mkdir(parents=True, exist_ok=True)
+                (desk / rel).unlink() if text is None else (desk / rel).write_text(text, newline="\n")
+            if report:
+                (box / f"report-{n}.md").write_text(report, "utf-8")
+        return work
+
+    def test_one_sentence_then_the_files_speak(self):
+        (self.root / ".env").write_text("KEY=1")
+        seen = {}
+
+        def look(desk, box, n):
+            seen.update(files=sorted(p.name for p in desk.iterdir()), brief=(box / "brief.md").read_text("utf-8"))
+            self.does({"a.py": "x = 3\n", "docs/new.md": "# new\n"})(desk, box, n)
+        page = self.gemini(look, self.does({"a.py": "x = 2\n"}))
+        _, out = self.run_task(page, root=self.root, checks=[PASS])
+        self.assertEqual((out["state"], out["round"], page.chosen), ("done", 2, [str(self.shared)]))
+        self.assertEqual(len({cid for cid, _ in page.sent}), 1)
+        self.assertRegex(page.sent[0][1], r"：先看已关联的 \S+ 文件夹里的 geminidock-work/\S+/\.gemini-task/\S+/brief\.md")
+        self.assertEqual(seen["files"], [".gemini-task", "a.py", "b.txt"])  # no credentials
+        self.assertIn(f"`{self.root}` 的一份工作副本", seen["brief"])
+        self.assertIn("- .env", seen["brief"])
+        self.assertEqual(((self.root / "a.py").read_text(), (self.root / "docs/new.md").read_text()), ("x = 2\n", "# new\n"))
+        self.assertEqual(list(self.shared.iterdir()), [])  # nothing stays behind
+        self.assertFalse(engine.before(out["task_id"]).exists())
+        self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py", "docs/new.md"])
+        self.assertEqual(((self.root / "a.py").read_text(), (self.root / "docs/new.md").exists()), ("x = 1\n", False))
+
+    def test_what_the_person_changes_meanwhile_is_theirs(self):
+        def work(desk, box, n):
+            (self.root / "b.txt").write_text("edited by me")
+            self.does({"a.py": "x = 2\n", "b.txt": "edited by Gemini"})(desk, box, n)
+        _, out = self.run_task(self.gemini(work), root=self.root)
+        self.assertEqual((out["state"], (self.root / "b.txt").read_text(), (self.root / "a.py").read_text()), ("partial", "edited by me", "x = 2\n"))
+        self.assertIn("- b.txt：项目里的这个文件在这期间被改过", out["result"])
+        self.assertEqual((Path(self.store.get(out["task_id"])["task_dir"]) / "left-out/b.txt").read_text(), "edited by Gemini")
+        self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py"])
+
+    def test_only_what_may_change_goes_back(self):
+        page = self.gemini(self.does({"a.py": "x = 3\n", "b.txt": None, "helper.py": "1", ".env": "KEY=2"}), self.does({"a.py": "x = 2\n"}))
+        _, out = self.run_task(page, root=self.root, allow=["a.py"], checks=[PASS])
+        self.assertEqual((out["state"], (self.root / "b.txt").read_text()), ("done", "mine"))
+        self.assertFalse((self.root / "helper.py").exists() or (self.root / ".env").exists())
+        self.assertIn("- helper.py：不在允许修改的范围内", out["result"])  # said in the end, although it was in the first round
+        self.assertIn("- .env：密钥类文件", out["result"])
+
+    def test_a_proposal_stays_out_of_the_project(self):
+        _, out = self.run_task(self.gemini(self.does({"a.py": "x = 2\n"})), root=self.root, apply=False)
+        self.assertEqual((out["state"], (self.root / "a.py").read_text()), ("done", "x = 1\n"))
+        self.assertIn("- a.py：说好只出方案", out["result"])
+
+    def test_stopping_early_and_a_follow_up(self):
+        """What Gemini did before it stopped halfway is not lost, and a follow-up starts from the project as it is then."""
+        page = self.gemini(self.does({"one.txt": "1"}, report=""), self.does({"a.py": "x = 2\n"}, "状态：部分完成\n还差一点"),
+                           lambda desk, box, n: self.does({"a.py": (desk / "a.py").read_text() + "z = 1\n"})(desk, box, n))
+        _, out = self.run_task(page, root=self.root)
+        self.assertEqual((out["state"], out["round"], (self.root / "one.txt").read_text()), ("partial", 2, "1"))
+        (self.root / "a.py").write_text("x = 7\n", newline="\n")
+        api.followup(self.store, out["task_id"], "再加一行 z", worker=self.start(page))
+        self.assertEqual(api.wait(self.store, out["task_id"], 40)["state"], "done")
+        self.assertEqual((self.root / "a.py").read_text(), "x = 7\nz = 1\n")
+        self.assertEqual(list(self.shared.iterdir()), [])
+
+    def test_gemini_gets_no_more_than_the_folder(self):
+        """Seen on 29 December 2026: it did not find the folder and asked to search the whole computer."""
+        page = self.gemini(self.does({}, report=""), self.does({"a.py": "x = 2\n"}))
+        say, asked = page.answer, []
+
+        def answer(message, conversation):
+            said = say(message, conversation)
+            asked.append(message)
+            return said if len(asked) > 1 else "搜索文件夹\n要允许 Gemini 在你的设备上搜索文件和文件夹名称以查找相关文件夹吗？"
+        page.answer = answer
+        _, out = self.run_task(page, root=self.root)
+        self.assertEqual((out["state"], out["round"]), ("done", 2))
+        again = (Path(self.store.get(out["task_id"])["task_dir"]) / "round-2.md").read_text("utf-8")
+        self.assertIn(f"项目就在 {self.shared.name} 文件夹里的 geminidock-work/", again)
+
+    def test_a_lost_copy_deletes_nothing(self):
+        def work(desk, box, n):
+            shutil.rmtree(desk)
+        _, out = self.run_task(self.gemini(work, self.does({"a.py": "x = 2\n"})), root=self.root)
+        self.assertEqual((out["state"], (self.root / "a.py").read_text(), (self.root / "b.txt").read_text()), ("done", "x = 2\n", "mine"))
+
+    def test_a_cancelled_task_can_still_be_reverted(self):
+        """Called off: what Gemini did so far stays out of the project, and the copy goes."""
+        page = self.gemini(self.does({"a.py": "half"}, report=""))
+        page.busy_polls = 10**6
+        out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, surface="app", worker=self.start(page))
+        end = time.time() + 10
+        while self.store.get(out["task_id"])["phase"] != "wait" and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(api.cancel(self.store, out["task_id"])["state"], "cancelled")
+        self.assertEqual(((self.root / "a.py").read_text(), list(self.shared.iterdir())), ("x = 1\n", []))
+
+    def test_a_copy_that_could_not_be_removed_goes_later(self):
+        with mock.patch.object(engine, "clear", lambda task: None):
+            _, first = self.run_task(self.gemini(self.does({})), root=self.root)
+        old = self.desk
+        self.assertTrue(old.exists())
+        (self.shared / "geminidock-work/mine").mkdir()  # not ours
+        self.run_task(self.gemini(self.does({"a.py": "x = 2\n"})), root=self.root, title="另一件")
+        self.assertEqual([p.name for p in (self.shared / "geminidock-work").iterdir() if p.is_dir()], ["mine"])
+
+    # These say nothing about the copy, or are about folders that hold the project.
+    test_the_folder_has_to_be_connected_by_the_person = test_a_conversation_without_the_folder_is_reported = None
+    test_the_conversation_gets_its_name_here_too = test_a_long_task_that_shows_its_steps_is_left_to_work = None
+    test_what_was_done_before_stopping_halfway_can_be_reverted = None
+    test_a_refresh_does_not_stop_gemini = test_a_web_task_still_carries_everything = None
+
+
 class FolderListTests(unittest.TestCase):
     def test_the_list_of_the_account_that_is_signed_in(self):
         base = Path(tempfile.mkdtemp(prefix="gdock-local-"))
@@ -2765,6 +2987,57 @@ class FolderListTests(unittest.TestCase):
             real = Path(os.path.realpath(base / "work"))
             self.assertEqual((folders.available(), folders.covering(project), folders.attached("12ab"), folders.attached("ff")), (True, real, [real], []))
             self.assertEqual((folders.inside(project, real), folders.inside(real, real), folders.covering(base)), ("p", "", None))
+            self.assertEqual(folders.roomiest(), real)  # the other one is not there any more
+
+
+def _tiny_app(base: Path) -> Path:
+    """An app folder with the parts that the patch looks at: an archive of three files, and a program that knows its checksum."""
+    app, files, offset = base / "app-9.1.0", {}, 0
+    parts = {"main.js": b"main()", "preload.js": b"preload()\n", "z.js": b"z"}
+    for name, data in parts.items():
+        digest = hashlib.sha256(data).hexdigest()
+        files[name] = {"size": len(data), "offset": str(offset), "integrity": {"algorithm": "SHA256", "hash": digest, "blockSize": 4194304, "blocks": [digest]}}
+        offset += len(data)
+    header = json.dumps({"files": {"src": {"files": files}}}, separators=(",", ":")).encode()
+    size = (len(header) + 3) & ~3
+    (app / "resources").mkdir(parents=True)
+    (app / "resources/app.asar").write_bytes(struct.pack("<4I", 4, size + 8, size + 4, len(header)) + header.ljust(size, b"\0") + b"".join(parts.values()))
+    (app / "Gemini.exe").write_bytes(b"MZ" + b'{"file":"resources\\\\app.asar","alg":"SHA256","value":"' + hashlib.sha256(header).hexdigest().encode() + b'"}tail')
+    return app
+
+
+class ThinkingTests(unittest.TestCase):
+    """The optional patch in windows/thinking, on a made-up app."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("patch_gemini", Path(__file__).resolve().parent.parent / "thinking/patch_gemini.py")
+        self.patch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.patch)
+        self.patch.is_gemini_running = lambda: []
+        base = Path(tempfile.mkdtemp(prefix="gdock-thinking-"))
+        self.patch.BACKUP_ROOT = base / "backup"
+        self.app = _tiny_app(base)
+        self.files = [self.app / "resources/app.asar", self.app / "Gemini.exe"]
+
+    def test_on_and_off(self):
+        original = [f.read_bytes() for f in self.files]
+        out = self.patch.apply_patch(self.app, "high", restart=False, dry_run=False)
+        self.assertTrue(out["patched"] and out["exe_hash_match"] and out["preload_hash_match"] and out["main_hash_match"] and out["backup_present"])
+        self.assertIn(b"GGPP", self.files[0].read_bytes())  # where it comes from stays with it
+        once = [f.read_bytes() for f in self.files]
+        self.patch.apply_patch(self.app, "high", restart=False, dry_run=False)
+        self.assertEqual([f.read_bytes() for f in self.files], once)
+        self.assertFalse(self.patch.restore_backup(self.app, restart=False)["patched"])
+        self.assertEqual([f.read_bytes() for f in self.files], original)
+
+    def test_patched_files_are_never_kept_as_the_originals(self):
+        self.patch.apply_patch(self.app, "high", restart=False, dry_run=False)
+        self.patch.BACKUP_ROOT = self.app.parent / "elsewhere"
+        with self.assertRaises(RuntimeError):
+            self.patch.apply_patch(self.app, "low", restart=False, dry_run=False)
+        with self.assertRaises(FileNotFoundError):
+            self.patch.restore_backup(self.app, restart=False)
+        self.assertFalse(self.patch.BACKUP_ROOT.exists())
 
 
 class SetupTests(unittest.TestCase):

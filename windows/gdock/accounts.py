@@ -363,6 +363,25 @@ def inspect(store: Store, surface: str, enroll: bool = False, limit: float = flo
         driver.close()
 
 
+def look_again(store: Store) -> bool:
+    """The person may switch the desktop app to another account and back at any time, and what is on record is from the
+    last look. If the chosen account is signed in there now without us knowing, take note of it. Returns whether it was so."""
+    v = view(store)
+    if not v.prefs["default"] or v.prefs["where"] == "web" or "app" not in v.names or "app" in v.off or v.is_default("app"):
+        return False
+    driver = gemini.Driver("app", store)
+    try:
+        now = driver.signed_in()
+    except GdockError:
+        now = ""
+    finally:
+        driver.close()
+    if not now or now != (v.prefs["account"] or v.account(v.prefs["default"])):
+        return False
+    inspect(store, "app", enroll=True, limit=SCAN_ONE)
+    return True
+
+
 def scan(store: Store, budget: float = float("inf"), look=inspect, progress=lambda surface, seen: None) -> int:
     """Look at every account. Ends after about `budget` seconds; the next call goes on from there. Returns how many are left."""
     limited = budget < float("inf")

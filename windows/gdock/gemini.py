@@ -34,6 +34,7 @@ MODELS = [m.strip() for m in os.environ.get("GEMINIDOCK_MODELS", "Carbon,Neon").
 MODEL_NAMES = {"carbon": "碳", "neon": "霓虹", "hydrogen": "氢", "helium": "氦"}
 ACCEPT_CONSENT = os.environ.get("GEMINIDOCK_ACCEPT_TASK_CONSENT") == "1"  # agree to the Task mode consent on the person's behalf
 TOP_LEVEL = re.compile(r"(?:\s|\(|（)(高|High|極高|极高|Max)(?:[)）]|$)", re.I)
+_HIGH = re.compile(r"^(?:(?:selected|已选中|已選中)\s*)?(?:high|max|高|极高|極高)(?!\w)", re.I)  # that level in the menu, "Selected High Extra thorough"
 OFFER = re.compile(r"upgrade|unlock|升级|解锁|升級|解鎖", re.I)
 _PREFIX_NOISE = re.compile(r"^(?:(?:已选中|已選中|selected)\s+)?(?:gemini\s+)?(?:\d+(?:\.\d+)?\s+)?", re.I)
 
@@ -331,17 +332,23 @@ class Driver:
         finally:
             lock.release()
 
-    def renew(self) -> None:
-        """Leave a page that hangs behind: with a new window, or in the desktop app with a new conversation."""
+    def renew(self, stop: bool = True) -> None:
+        """Leave a page that hangs behind: with a new window, or in the desktop app with a new conversation. Without
+        `stop` Gemini may go on with what it does there."""
         if self.surface != "app":
             self.dismiss(only_mine=False)
             return
         with contextlib.suppress(GdockError), self.session(lock_timeout=30) as ui:
             page = ui.read()
-            if page.stop is not None and not page.foreign_turn_last and not ui.in_use():
+            if stop and page.stop is not None and not page.foreign_turn_last and not ui.in_use():
                 self.bridge.call("invoke", i=page.stop)
                 ui.until(lambda p: not p.generating, 5)
             ui.start_conversation("chat")
+
+    def signed_in(self) -> str:
+        """Whose window that is right now, by looking at it as it is; '' if there is none or it does not say."""
+        hwnd = self._find_window()
+        return Ui(self.bridge, hwnd, self.surface, time.monotonic() + 5)._snapshot().account if hwnd else ""
 
     def _lock(self) -> FileLock:
         return FileLock(STATE_DIR / "locks" / (re.sub(r"\W+", "_", self.surface) + ".lock"))
@@ -497,6 +504,7 @@ class Ui:
         self.hwnd = hwnd
         self.surface = surface
         self.items: list[dict] = []  # the last look at the page
+        self.high = False  # does the model chosen by `use_model` think at the high level
         self.reopen: Callable[[str, str], Page] | None = None
         self._allow_reopen = True
 
@@ -678,38 +686,45 @@ class Ui:
         return page
 
     def attach_folder(self, folder: Path) -> None:
-        """Give a new task one of the folders the person connected. Whether it worked is checked again after sending,
-        by what the app notes about the conversation."""
-        want = folder.name.casefold()
-        named = lambda p: any(want == n.casefold() or want in re.split(r"[\\/]", n.casefold()) for n in p.folders_chosen)  # noqa: E731
-        page = self.until(lambda p: p.folder_button is not None or named(p) or _has_interrupt(p), 10) or self.read()
+        """Give a new task exactly this one of the folders the person connected. The app keeps what was chosen last, so
+        another one may have to go first. Whether it worked is checked again after sending, by what the app notes
+        about the conversation."""
+        def is_it(name: str) -> bool:  # "Project C:\\Work\\Project"; another folder may have the same name, or lie inside
+            path = re.search(r"(?:[A-Za-z]:\\|\\\\).*$", name)
+            return path is not None and os.path.normcase(os.path.realpath(path.group(0))) == os.path.normcase(str(folder))
+        page = self.until(lambda p: p.folder_button is not None or _has_interrupt(p), 10) or self.read()
         if _has_interrupt(page):
             page = self.ready()
-        if named(page):
-            return
         if page.folder_button is None:
-            raise NoTaskMode("桌面端的任务模式里找不到「文件夹」按钮，这个账号可能还没有开放本地文件夹")
+            raise NoTaskMode("桌面端的任务模式里找不到文件夹按钮，这个账号可能还没有开放本地文件夹")
         self._may_navigate(page)
-        self._press(page.folder_button, "expand", "invoke")
-
-        def entry(p: Page) -> int | None:
-            """The menu entry of the folder: by its whole path if that is shown, else by its name."""
-            whole = [i for i, n in p.menu if str(folder).casefold() in n.casefold()]
-            first = [i for i, n in p.menu if re.split(r"[\n,，]", n)[0].strip().casefold() == want]
-            return next((hits[0] for hits in (whole, first) if len(hits) == 1), None)
-        page = self.until(lambda p: entry(p) is not None, 6) or self.read()
-        choice = entry(page)
-        if choice is None:
-            seen = "、".join(n.split("\n")[0][:40] for _, n in page.menu[:12]) or "空的"
-            if page.folder_button is not None:
-                with contextlib.suppress(BridgeError):
-                    self._press(page.folder_button, "collapse", "invoke")
-            raise WindowUnavailable(f"「文件夹」菜单里没有找到 {folder.name}（菜单里是：{seen}）")
-        self._press(choice, "invoke", "select", "toggle")
-        page = self.until(lambda p: named(p) or _has_interrupt(p), 6) or self.read()
-        if _has_interrupt(page):  # Gemini asks the person whether this folder may be shared
-            self.flash()
-            raise NeedsHuman(f"Gemini 要你确认能不能使用文件夹 {folder}，请在闪烁的 Gemini 窗口里点允许，任务会自动继续")
+        for _ in range(3):
+            if not page.folder_items:
+                self._press(page.folder_button, "expand", "invoke")
+                page = self.until(lambda p: p.folder_items, 6) or self.read()
+            target = next((i for i, n, _ in page.folder_items if is_it(n)), None)
+            chosen = [n for _, n, on in page.folder_items if on]
+            if target is not None and not chosen:
+                self._press(target, "invoke", "select")  # closes the list as well
+                page = self.until(lambda p: p.folder_chosen and not p.folder_items or _has_interrupt(p), 6) or self.read()
+                if _has_interrupt(page):
+                    self.flash()
+                    raise NeedsHuman(f"Gemini 要你确认能不能使用文件夹 {folder}，请在闪烁的 Gemini 窗口里点允许，任务会自动继续")
+                if page.folder_chosen:
+                    return
+                continue
+            seen = "、".join(n for _, n, _ in page.folder_items) or "空的"
+            if page.folder_button is not None and page.folder_items:
+                self._press(page.folder_button, "collapse", "invoke")
+                page = self.until(lambda p: not p.folder_items, 5) or self.read()
+            if target is None:
+                raise WindowUnavailable(f"桌面端的文件夹列表里没有 {folder}（列表里是：{seen}）")
+            if len(chosen) == 1 and is_it(chosen[0]):
+                return
+            if page.folder_clear is not None:
+                self.bridge.call("invoke", i=page.folder_clear)
+                page = self.until(lambda p: not p.folder_chosen, 5) or self.read()
+        raise WindowUnavailable(f"没能在桌面端选中文件夹 {folder}")
 
     def _open_sidebar(self, page: Page, test: Callable[[Page], object]) -> Page | None:
         invoked, no_expand = 0, False
@@ -817,8 +832,8 @@ class Ui:
         return page
 
     def rename(self, page: Page, title: str) -> bool:
-        """Give the open conversation a name, through its menu; only on the new layout. Whether that works or not, the
-        task goes on: nothing is raised except when the bridge died, and whatever was opened for it is closed again."""
+        """Give the open conversation a name, through its menu. Whether that works or not, the task goes on: nothing is
+        raised except when the bridge died, and whatever was opened for it is closed again."""
         def look(test: Callable[[list[dict]], dict | None], seconds: float = 4.0) -> dict | None:
             end = min(time.monotonic() + seconds, self.deadline)
             while True:
@@ -835,7 +850,7 @@ class Ui:
             """The only text field left while the dialog is open, besides the address bar and our own."""
             edits = [o for o in items if o["type"] == "edit" and "OmniboxViewViews" not in o.get("cls", "") and o.get("aid") != "geminidock-relay"]
             return edits[0] if len(edits) == 1 and "ql-editor" not in edits[0].get("cls", "") and any(called(CANCEL, "button")([o]) for o in items) else None
-        if page.anchor is None or page.conversation_menu is None or self.in_use():
+        if page.conversation_menu is None or self.in_use():
             return False
         try:
             self._press(page.conversation_menu, "expand", "invoke")
@@ -952,12 +967,14 @@ class Ui:
         Returns the model as the page names it, and the models that turned out to need a bigger plan.
         """
         locked: list[str] = []
+        self.high = False
         if not wanted:
             return "", locked
         page = self.until(lambda p: p.model_button is not None, 10) or self.read()
         if page.model_button is None:
             raise NoModel(f"{self.surface} 的页面上找不到模型选择，没法确认用的是 {'或'.join(wanted)}")
         if _matches_exact(page.model, wanted[0], strip_level=True) and TOP_LEVEL.search(page.model):
+            self.high = True
             return page.model, locked
         for model in wanted:
             page = menu = self._model_menu(page)
@@ -988,8 +1005,10 @@ class Ui:
                 top = usable_levels[-1] if usable_levels else None
                 if top and not top[2]:
                     self._press(top[0], "invoke", "select")
-                    self.until(lambda p: not p.thinking_options or any(o[1] == top[1] and o[2] for o in p.thinking_options), 5)
+                    self.until(lambda p: not p.thinking_options or any(o[1].endswith(top[1]) and o[2] for o in p.thinking_options), 5)
+                self.high = bool(top and _HIGH.match(top[1]))
             page = self._close_model_menu()
+            self.high = self.high or bool(TOP_LEVEL.search(page.model))
             if not is_model(page.model, model):
                 raise NoModel(f"{self.surface} 没能切到 {model}（现在是 {page.model or '未知'}），这次没有发送")
             return page.model, locked

@@ -19,11 +19,14 @@ from .errors import GdockError, LeaseLost
 from .protocol import Answer, file_block
 
 TASK_ROOT = ".gemini-task"
+DESK_ROOT = "geminidock-work"  # in a folder connected to Gemini: working copies of projects that are not in one
 MAX_FILE_BYTES = 200_000
 MAX_TREE_LINES = 400
 MAX_KEPT_BYTES = 20_000_000  # larger files are only watched, not copied, before Gemini edits a project itself
+MAX_LENT_BYTES = 300_000_000  # of a project in a working copy
 CREATE_NO_WINDOW = 0x08000000
-_SKIP_DIRS = {".git", TASK_ROOT, "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build", "target", ".idea", ".vs"}
+_JUNK_DIRS = {".git", TASK_ROOT, DESK_ROOT, "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+_SKIP_DIRS = _JUNK_DIRS | {"dist", "build", "target", ".idea", ".vs"}
 _SECRET = re.compile(r"(^|/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|key|p12|pfx|kdbx|ppk)|credentials(\.json)?|secrets?\.(json|ya?ml|toml|env))$", re.I)
 # Names Windows treats specially, and characters it does not allow.
 _BAD_NAME = re.compile(r'[<>:"|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)', re.I)
@@ -112,8 +115,9 @@ class Applied:
 
 
 class Workspace:
-    def __init__(self, root: Path, task_dir: Path, allow: list[str] | None = None):
+    def __init__(self, root: Path, task_dir: Path, allow: list[str] | None = None, copy: bool = False):
         self.root = Path(os.path.realpath(root))
+        self.copy = copy  # a working copy, see `lend`: every file in it counts, whatever git thinks
         self.task_dir = task_dir
         self.allow = [a for a in (allow or []) if a.strip()]
 
@@ -144,22 +148,26 @@ class Workspace:
             raise ValueError(f"outside the allowed scope ({', '.join(self.allow)})")
         return inner, real
 
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        # Never the inherited input: inside the MCP server that is the host's pipe, which our main thread is reading.
+        # A child that touches it hangs until the host sends its next message, often only when it gives up waiting.
+        return subprocess.run(["git", *args], cwd=self.root, capture_output=True, stdin=subprocess.DEVNULL, timeout=15, creationflags=CREATE_NO_WINDOW)
+
     def all_files(self) -> list[str]:
         try:
-            # Never the inherited input: inside the MCP server that is the host's pipe, which our main thread is reading.
-            # A child that touches it hangs until the host sends its next message, often only when it gives up waiting.
-            out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=self.root, capture_output=True,
-                                 stdin=subprocess.DEVNULL, timeout=15, creationflags=CREATE_NO_WINDOW)
-            if out.returncode == 0:
-                names = [n for n in out.stdout.decode("utf-8", "replace").split("\0") if n]
-                return sorted(n for n in names if not n.startswith(TASK_ROOT + "/") and (self.root / n).is_file())
+            # A project in a folder that the repository around it ignores (tmp/, say) has no files as far as git is concerned.
+            if not self.copy and ((self.root / ".git").exists() or self._git("check-ignore", "-q", ".").returncode != 0):
+                out = self._git("ls-files", "-co", "--exclude-standard", "-z")
+                if out.returncode == 0:
+                    names = [n for n in out.stdout.decode("utf-8", "replace").split("\0") if n]
+                    return sorted(n for n in names if not n.startswith((TASK_ROOT + "/", DESK_ROOT + "/")) and (self.root / n).is_file())
         except (OSError, subprocess.TimeoutExpired):
             pass
-        found = []
+        found, skip = [], _JUNK_DIRS if self.copy else _SKIP_DIRS
         for base, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+            dirs[:] = [d for d in dirs if d not in skip]
             found += [Path(base, f).relative_to(self.root).as_posix() for f in files]
-            if len(found) > 20_000:
+            if len(found) > 20_000 and not self.copy:
                 break
         return sorted(found)
 
@@ -433,7 +441,18 @@ class Workspace:
         The first kind gets a backup and can be reverted. The second is only reported: it may just as well be
         the person who changed those.
         """
-        old, now, changed, outside = self._seen(store), {}, [], []
+        changed, outside = [], []
+        for rel, before, known in self._compare(store):
+            if (self.allow and not matches(rel, self.allow)) or not known:
+                outside.append(rel)
+                continue
+            self._backup(rel, before)
+            changed.append(rel)
+        return changed, outside
+
+    def _compare(self, store: Path) -> list[tuple[str, bytes | None, bool]]:
+        """(path, content at the snapshot or None if there was no such file, is that content known) of what is different now."""
+        old, now, out = self._seen(store), {}, []
         for rel in self.all_files():
             with contextlib.suppress(OSError):
                 stat = (self.root / rel).stat()
@@ -444,12 +463,74 @@ class Workspace:
             before = read_file(store / "files" / rel) if rel in old else None
             if rel in old and rel in now and before is not None and before == read_file(self.root / rel):
                 continue  # saved again without a change
-            if (self.allow and not matches(rel, self.allow)) or (rel in old and before is None):
-                outside.append(rel)
+            out.append((rel, before, rel not in old or before is not None))
+        return out
+
+    # ---- when Gemini works on a copy of the project ------------------------------------
+
+    def lend(self, desk: Path, store: Path, first: list[str]) -> list[str]:
+        """Bring the working copy up to date with the project. Returns the files that are not in it.
+
+        Those that the task names (`first`) or may change go in before the rest, should the project be too large.
+        """
+        note = store / "lent.json"
+        old, lent, left, used, sizes = json.loads(read_file(note) or b"{}"), {}, [], 0, {}
+        for rel in self.all_files():
+            with contextlib.suppress(OSError):
+                stat = (self.root / rel).stat()
+                sizes[rel] = [stat.st_size, stat.st_mtime_ns]
+        named = [*first, *self.allow]
+        for rel in sorted(sizes, key=lambda r: (not matches(r, named), sizes[r][0])):
+            mark, target = sizes[rel], desk / rel
+            if mark[0] > MAX_KEPT_BYTES or used + mark[0] > MAX_LENT_BYTES:
+                left.append(rel)
                 continue
-            self._backup(rel, before)
-            changed.append(rel)
-        return changed, outside
+            if old.get(rel) != mark or not target.is_file():
+                try:
+                    _, real = self.resolve(rel, write=False)  # no credentials, nothing from outside the project
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(real, target)
+                except (ValueError, OSError):
+                    left.append(rel)
+                    continue
+            lent[rel], used = mark, used + mark[0]
+        for rel in set(old) - set(lent):
+            (desk / rel).unlink(missing_ok=True)
+        store.mkdir(parents=True, exist_ok=True)
+        write_file(note, json.dumps(lent, ensure_ascii=False).encode("utf-8"))
+        return sorted(left)
+
+    def take_back(self, desk: Path, store: Path, still_ours: Callable[[], object] = lambda: None, apply: bool = True) -> tuple[list[str], list[tuple[str, str]]]:
+        """Bring what Gemini changed in the working copy into the project: (files changed, (file, why not) for the others).
+
+        A file that somebody else changed in the project meanwhile stays as it is. Whatever does not go into the
+        project is kept in the task's folder, under `left-out`. Doing this again after a crash finishes the job.
+        """
+        copy, changed, left = Workspace(desk, self.task_dir, copy=True), [], []
+        for rel, before, known in copy._compare(store):
+            new = why = None
+            try:
+                new = read_file(copy.resolve(rel, write=False)[1])
+                inner, path = self.resolve(rel, write=False)
+                if not apply:
+                    why = "说好只出方案"
+                elif self.allow and not matches(inner, self.allow):
+                    why = "不在允许修改的范围内"
+                elif not known or read_file(path) not in (before, new):
+                    why = "项目里的这个文件在这期间被改过"
+            except ValueError:
+                why = "密钥类文件，或者不是项目里能写的位置"
+            if why is None:
+                still_ours()
+                if read_file(path) != new:
+                    self._backup(inner, before)
+                    write_file(path, new, over=(before, new))
+                changed.append(inner)
+                continue
+            left.append((rel, why))
+            if new is not None:
+                write_file(self.task_dir / "left-out" / rel, new)
+        return changed, left
 
     # ---- checks ------------------------------------------------------------------------
 

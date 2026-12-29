@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -91,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--together", choices=["on", "off"], help="几个账号能不能同时跑任务，默认不能")
     se.add_argument("--model", help="默认模型，可用逗号写备选顺序；auto 恢复原样")
     se.add_argument("--free", choices=["on", "off"], help="是否使用免费账号")
+    th = sub.add_parser("thinking", help="桌面端任务模式的思考强度：on 解锁低中高三档并默认用高，off 还原")
+    th.add_argument("action", choices=["status", "on", "off"])
+    th.add_argument("--backup-dir", help="原始文件的备份不在默认位置时指明")
     sub.add_parser("template", help="打印任务书模板")
     sub.add_parser("mcp", help="以 stdio MCP 服务运行")
     s = sub.add_parser("setup", help="把 MCP 服务接入宿主 Agent；powershell 则加入 geminidock 和 /geminidock 命令")
@@ -112,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "worker":
             return run_worker(a.task_id)
         store = Store()
+        if a.cmd == "thinking":
+            return thinking(store, a.action, a.backup_dir)
         if a.cmd in (None, "menu", "use", "settings"):
             from . import menu
             if a.cmd in ("use", "settings"):
@@ -160,6 +166,15 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("已停止等待，任务仍在后台继续。", file=sys.stderr)
         return 130
+
+
+def thinking(store: Store, action: str, backup_dir: str | None) -> int:
+    """Run the patch in windows/thinking, a program of its own under another licence."""
+    if action != "status" and any(t["surface"] in ("app", "auto") for t in store.recent(200, active_only=True)):
+        raise GdockError("桌面端还有任务没做完，等它结束再改，否则会被打断")
+    script = Path(__file__).resolve().parent.parent / "thinking" / "patch_gemini.py"
+    args = {"status": ["status"], "on": ["apply", "--restart"], "off": ["restore", "--restart"]}[action]
+    return subprocess.run([sys.executable, "-X", "utf8", str(script), *args, *(["--backup-dir", backup_dir] if backup_dir else [])], stdin=subprocess.DEVNULL).returncode
 
 
 def run_worker(task_id: str) -> int:

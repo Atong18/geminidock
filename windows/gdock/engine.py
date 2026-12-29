@@ -21,9 +21,9 @@ from . import accounts, folders
 from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer, NoModel, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from . import gemini
 from .gemini import Driver
-from .protocol import Answer, folder_file, folder_message, next_message, parse_answer, report_status, whose
-from .store import AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, STATE_DIR, Store, nothing_sent, open_choice
-from .workspace import Workspace, write_file
+from .protocol import Answer, copy_note, folder_file, folder_message, next_message, parse_answer, report_status, whose
+from .store import ACTIVE, AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, STATE_DIR, Store, nothing_sent, open_choice
+from .workspace import DESK_ROOT, TASK_ROOT, Workspace, read_file, write_file
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
 
@@ -38,11 +38,14 @@ MAX_WINDOW_FAILURES = 6
 MAX_WINDOW_FAILURES_AUTO = 3  # before a task that may go to any account tries the next one
 MAX_RESPAWNS = 5
 HUMAN_WAIT = 2 * 3600.0
+LOOK_AGAIN = 30.0  # seconds between looks at who is signed in to the desktop app, while no account may take the task
 STALL = 180.0  # seconds without any visible change before the page is loaded anew; doubles every time
 # All that Gemini says when its own side fails, as seen on 28 December 2026.
 _ERROR_ANSWER = re.compile(r"\b(?:encounter(?:ed|ing) an error|something went wrong)\b|(?:遇到|出现|发生|遇到了|出现了|发生了)(?:一个|一些|点)?(?:错误|问题)|出了(?:点|些)?(?:错|问题)|出错了|發生錯誤|出了點問題", re.I)
 # Its stock phrases for "not me", which on 28 December 2026 it now and then gave to a harmless task and did it when asked again.
 _REFUSAL = re.compile(r"我?只是(?:一个|个)?(?:大型)?语言模型|\b(?:just|only|as) an? (?:\w+ )?language model\b", re.I)
+# The card on which it asks for more than the connected folder, as seen on 29 December 2026. Nobody but the person may agree to that.
+_ASKS_LEAVE = re.compile(r"要?允许 Gemini .{2,120}吗？|\bAllow Gemini to .{2,160}\?", re.S)
 MAX_REFUSALS = 2  # how often a refused task is explained once more
 LABELS = {"pass": "通过", "fail": "失败", "known": "没有新增失败，这些在任务开始前就失败"}
 
@@ -69,14 +72,51 @@ def before(task_id: str) -> Path:
     return STATE_DIR / "before" / task_id
 
 
-def settle(ws: Workspace, task_id: str) -> tuple[list[str], list[str]]:
-    """Note what Gemini changed so far, so that it can be shown and reverted. See Workspace.collect."""
-    if not (before(task_id) / "seen.json").exists():
+def desk(task: dict) -> Path | None:
+    """The working copy that Gemini edits if the project is in no connected folder, else None."""
+    return Path(task["options"]["desk"]) if task["options"].get("desk") else None
+
+
+def settle(ws: Workspace, task: dict, still_ours=lambda: None) -> tuple[list[str], list[str]]:
+    """Note what Gemini changed in this round, so that it can be shown and reverted: (files changed, what else to report).
+
+    From a working copy the changes are brought into the project here, once per round. What comes later in the
+    project, such as a check that formats the files, is then not taken for somebody else's change.
+    """
+    store, copy = before(task["task_id"]), desk(task)
+    if not (store / "seen.json").exists():
         return [], []
-    changed, outside = ws.collect(before(task_id))
+    if copy is None:
+        changed, others = ws.collect(store)
+    else:
+        record, box = ws.task_dir / f"round-{task['round']}.back.json", copy / TASK_ROOT / task["task_id"]
+        if record.exists():
+            return tuple(json.loads(record.read_text("utf-8")))
+        if not (box / "brief.md").is_file():  # the copy is gone, which does not mean that Gemini deleted the project
+            return [], []
+        for path in box.glob("report-*.md"):
+            write_file(ws.task_dir / path.name, path.read_bytes())
+        changed, left = ws.take_back(copy, store, still_ours, task["options"].get("apply", True))
+        others = [f"{rel}：{why}" for rel, why in left]
+        write_file(record, json.dumps([changed, others], ensure_ascii=False).encode("utf-8"))
+        for rel, _ in left:
+            if (ws.root / rel).is_file():  # the next round starts from the project's own version again
+                with contextlib.suppress(OSError):
+                    (copy / rel).unlink(missing_ok=True)
     if changed:
         ws.write_patch()
-    return changed, outside
+    return changed, others
+
+
+def clear(task: dict) -> None:
+    """Forget the state of the project before the last round, and the working copy."""
+    shutil.rmtree(before(task["task_id"]), ignore_errors=True)
+    copy = desk(task)
+    if copy is not None and copy.parent.name == DESK_ROOT:
+        shutil.rmtree(copy / TASK_ROOT, ignore_errors=True)  # first: without it `settle` knows that the rest is no longer complete
+        shutil.rmtree(copy, ignore_errors=True)
+        if not any(p.name != ".gitignore" for p in copy.parent.glob("*")):
+            shutil.rmtree(copy.parent, ignore_errors=True)
 
 
 class Finished(Exception):
@@ -256,7 +296,7 @@ class Worker:
         self.set(deadline=self.task()["deadline"] + (time.time() - began))
 
     def _wait_turn(self) -> None:
-        tick, stuck = time.time(), 0.0
+        tick, stuck, looked = time.time(), 0.0, time.time()
         while True:
             task = self.task()
             if task["cancel"]:
@@ -280,6 +320,10 @@ class Worker:
             stuck = (stuck or time.time()) if why == NO_ACCOUNT else 0.0
             if stuck and time.time() - stuck > HUMAN_WAIT:
                 raise Finished("failed", why, "no_account")
+            if why == NO_ACCOUNT and time.time() - looked > LOOK_AGAIN:
+                looked = time.time()
+                if accounts.look_again(self.store):
+                    continue
             self.say(f"排队中：{why}")
             self.sleep(2)
 
@@ -325,7 +369,8 @@ class Worker:
                        "可以自己在 Gemini 里发一句话，看能不能正常回答，恢复后在设置菜单里选它并重新检查。", exc.code)
 
     def _line_up(self, options: dict) -> None:
-        options = {k: v for k, v in options.items() if k not in ("via", "inside", "prompts")}  # the next account may work differently
+        clear(self.task())
+        options = {k: v for k, v in options.items() if k not in ("via", "inside", "mount", "desk", "prompts")}  # the next account may work differently
         self.set(surface=AUTO, state=QUEUED, account="", options=options)
         self._wait_turn()
 
@@ -367,16 +412,46 @@ class Worker:
     def _use_folder(self, task: dict) -> None:
         """In the desktop app Gemini reads the brief and edits the project itself, so all we type is one sentence."""
         root = Path(task["dir"])
-        mount = folders.covering(root)
-        if mount is None:
-            raise NeedsHuman(f"Gemini 桌面端还没有关联这个项目的文件夹。请在 Gemini 桌面端打开 设置 → 任务 → 已关联的文件夹，点「添加文件夹」，选 {root}"
-                             "（选它的上级文件夹也行，里面的项目以后都不用再加）。加好后任务自动继续")
-        opts, brief, inside = task["options"], self.dir / "brief.md", folders.inside(root, mount)
+        mount, opts, brief, extra, note = folders.covering(root), task["options"], self.dir / "brief.md", {}, ""
+        if mount is None:  # work on a copy where Gemini may work already, rather than ask for one more folder
+            mount = folders.roomiest()
+            if mount is None:
+                raise NeedsHuman("Gemini 桌面端还没有关联任何文件夹。请在 Gemini 桌面端打开 设置 → 任务 → 已关联的文件夹，点「添加文件夹」，选你放项目的文件夹。"
+                                 "只用做这一次，不在里面的项目以后也能用。加好后任务自动继续")
+            name = re.sub(r"[^\w.-]+", "-", root.name).strip("-. ")[:40] or "project"
+            place = mount / DESK_ROOT / f"{name}-{self.id[-6:]}"
+            self.say(f"项目不在关联的文件夹里，在 {mount} 里放一份工作副本，做完带回项目")
+            self._sweep_desks(place.parent)
+            place.mkdir(parents=True, exist_ok=True)
+            if any((p / ".git").exists() for p in (mount, *mount.parents)):
+                write_file(place.parent / ".gitignore", b"*\n")
+            extra = {"desk": str(place)}
+            note = copy_note(str(root), self.ws.lend(place, before(self.id), opts.get("files") or []))
+        inside = folders.inside(Path(extra["desk"]) if extra else root, mount)
         text = brief.read_text("utf-8")
         if "## 怎么交付" not in text:
-            write_file(brief, folder_file(text, 1, opts.get("apply", True), opts.get("files")).encode("utf-8"))
-        write_file(self.dir / "round-1.typed.md", folder_message(self.id, 1, inside, title=opts.get("title", "")).encode("utf-8"))
-        self.set(options={**opts, "via": "folder", "inside": inside, "prompts": {**opts.get("prompts", {}), "1": "round-1.typed.md"}})
+            write_file(brief, folder_file(text, 1, opts.get("apply", True), opts.get("files"), note).encode("utf-8"))
+        write_file(self.dir / "round-1.typed.md", folder_message(self.id, 1, inside, title=opts.get("title", ""), mount=mount.name).encode("utf-8"))
+        self.set(options={**opts, **extra, "via": "folder", "inside": inside, "mount": mount.name, "prompts": {**opts.get("prompts", {}), "1": "round-1.typed.md"}})
+
+    def _sweep_desks(self, root: Path) -> None:
+        """Remove working copies that could not be removed when their task ended, because a file in them was open."""
+        for box in root.glob(f"*/{TASK_ROOT}/*"):
+            task = self.store.get(box.name)
+            if task and task["state"] not in ACTIVE and desk(task) == box.parent.parent:
+                clear(task)
+
+    def _lay_out(self, task: dict) -> None:
+        """Right before a message: put everything where Gemini works, and remember how it was."""
+        copy = desk(task)
+        if copy is None:
+            self.ws.snapshot(before(self.id))
+            return
+        self.ws.lend(copy, before(self.id), task["options"].get("files") or [])
+        for path in [self.dir / "brief.md", *self.dir.glob("round-*.md")]:
+            if not re.search(r"\.(prompt|typed)\b", path.name):
+                write_file(copy / TASK_ROOT / self.id / path.name, path.read_bytes())
+        Workspace(copy, self.dir, copy=True).snapshot(before(self.id))
 
     def _send(self, task: dict) -> None:
         n = task["round"]
@@ -427,7 +502,7 @@ class Worker:
                     page = ui.start_conversation(mode)
                     ui.check_account(page, account)
                     if in_folder(task):
-                        mount = folders.covering(task["dir"])
+                        mount = folders.covering(desk(task) or task["dir"])
                         if mount is None:
                             raise WindowUnavailable("项目的文件夹刚刚被取消关联")
                         ui.attach_folder(mount)
@@ -452,9 +527,12 @@ class Worker:
                             merged.append(m)
                             seen.add(k)
                     accounts.remember(self.store, task["surface"], model=model or known.get("model", ""), locked=sorted(merged))
-                self.say(f"正在发送第 {n} 轮" + (f"（{model}）" if model else ""))
+                level = "" if not model or gemini.TOP_LEVEL.search(model) else "，高思考" if ui.high else "，这里没有高思考档"
+                self.say(f"正在发送第 {n} 轮" + (f"（{model}{level}）" if model else ""))
+                if model and task["options"].get("low") != (not ui.high):
+                    self.set(options={**self.task()["options"], "low": not ui.high})
                 if in_folder(task):
-                    self.ws.snapshot(before(self.id))
+                    self._lay_out(task)
                 self.count("send_lookups", reset=True)
                 try:
                     conv_id = ui.send(text, self.id, n, task["conv_id"], account, committing=committing)
@@ -562,6 +640,11 @@ class Worker:
                 self._next_round("刚才的回答不对题。这是一件普通的改代码的活，" + ("请从头照 brief.md 做一遍。" if in_folder(task) else
                                  "要求和文件都在这个对话的第一条消息里（有附件就打开附件）。请从头做一遍，按那里说的格式完整回答。"))
                 return
+            if idle >= 2 and in_folder(task) and _ASKS_LEAVE.search(said[-600:]) and self.count("nudges") <= MAX_NUDGES:
+                self.say("Gemini 想要项目以外的权限，没有同意，告诉它文件在哪、接着做")
+                where = " 文件夹里的 ".join(x for x in (task["options"].get("mount", ""), task["options"].get("inside", "")) if x) or "已关联的那个文件夹"
+                self._next_round(f"你停下来问：\n{said[-600:]}\n\n不用这个权限，也不用搜索电脑。项目就在 {where}，文件夹已经挂在这个对话上，直接打开里面的文件，把剩下的做完。", keep_span=True)
+                return
         if not page.generating and idle >= IDLE_POLLS:
             if self.count("nudges") > MAX_NUDGES:
                 raise Finished("failed", "Gemini 多次中途停下，没有给出完整结果。", "stalled")
@@ -579,13 +662,14 @@ class Worker:
 
     def report(self, n: int) -> str:
         """What Gemini wrote about a round it did in the folder, '' if there is nothing yet."""
-        path = self.dir / f"report-{n}.md"
-        return path.read_bytes()[:200_000].decode("utf-8-sig", "replace").strip() if path.is_file() else ""
+        copy, name = desk(self.task()), f"report-{n}.md"
+        raw = (copy and read_file(copy / TASK_ROOT / self.id / name)) or read_file(self.dir / name) or b""
+        return raw[:200_000].decode("utf-8-sig", "replace").strip()
 
     def _stalled(self, page, n: int) -> bool:
         """Has nothing changed on the page for a while? The answer may be lost on its way, which the page never notices."""
         c, now = self.task()["counters"], time.time()
-        seen = hashlib.sha256(repr(page.turn(self.id, n).segments).encode()).hexdigest()[:12]
+        seen = hashlib.sha256(repr(page.progress).encode()).hexdigest()[:12]  # a task may work for long and only show its steps
         if c.get("seen") != [n, seen]:
             self.set(counters={**c, "seen": [n, seen], "seen_at": now})
             return False
@@ -598,7 +682,7 @@ class Worker:
         n, conv_id = task["round"], task["conv_id"]
         self.say("Gemini 几分钟没有动静，刷新页面看看")
         self.count("refreshed")
-        self.driver.renew()
+        self.driver.renew(stop=False)
         with self.driver.session(lock_timeout=30.0, conv_id=conv_id) as ui:
             page = ui.ready()
             if self.driver.surface == "app" and page.conv_id != conv_id:
@@ -624,16 +708,32 @@ class Worker:
 
     # ---- process -----------------------------------------------------------------------
 
+    def _settle(self, task: dict) -> tuple[list[str], list[str]]:
+        return settle(self.ws, task, still_ours=lambda: self.set(heartbeat=time.time()))  # fails if another worker took over
+
     def _process_folder(self, task: dict) -> None:
-        n, opts = task["round"], task["options"]
-        changed, outside = settle(self.ws, self.id)
+        n, opts, copy = task["round"], task["options"], desk(task)
+        changed, others = self._settle(task)
         report = self.report(n)
         if changed:
             self.say(f"第 {n} 轮改了 {len(changed)} 个文件：{'、'.join(changed[:6])}")
+        if copy:
+            done = set(changed)
+            for k in range(n - 1, 0, -1):  # what an earlier round left out counts too, unless a later one got it done
+                record = self.dir / f"round-{k}.back.json"
+                if record.exists():
+                    earlier, left = json.loads(record.read_text("utf-8"))
+                    others += [o for o in left if o not in others and o.rpartition("：")[0] not in done]
+                    done |= set(earlier)
+            if others:
+                report += (f"\n\n## 没有带回项目的改动\nGemini 是在工作副本里做的，下面这些没有写进项目，它的版本留在 {self.dir / 'left-out'}：\n"
+                           + "\n".join(f"- {o}" for o in others[:50]))
+            clash = any("被改过" in o for o in others)
+            return self._verify(task, Answer(report=report, status="partial" if clash and report_status(report) != "blocked" else report_status(report)))
         if changed and not opts.get("apply", True):
             report += "\n\n## 说好只出方案，但这些文件变了\n" + "\n".join(f"- {p}" for p in changed) + "\n可以用 revert 撤销。"
-        if outside:
-            report += "\n\n## 范围之外也有文件变了\n可能是 Gemini 改的，也可能是你自己改的，没有动它们，请检查：\n" + "\n".join(f"- {p}" for p in outside[:50])
+        if others:
+            report += "\n\n## 范围之外也有文件变了\n可能是 Gemini 改的，也可能是你自己改的，没有动它们，请检查：\n" + "\n".join(f"- {p}" for p in others[:50])
         self._verify(task, Answer(report=report, status=report_status(report)))
 
     def _process(self, task: dict) -> None:
@@ -737,9 +837,10 @@ class Worker:
         task = self.task()
         n = task["round"] + 1
         if in_folder(task):
+            self._settle(task)  # the next message starts a new comparison
             (self.dir / f"round-{n}.md").write_text(folder_file(body, n, task["options"].get("apply", True)), "utf-8")
         title = task["options"].get("title", "")
-        text = folder_message(self.id, n, task["options"].get("inside", ""), f"round-{n}.md", title) if in_folder(task) else next_message(self.id, n, body, title)
+        text = folder_message(self.id, n, task["options"].get("inside", ""), f"round-{n}.md", title, task["options"].get("mount", "")) if in_folder(task) else next_message(self.id, n, body, title)
         self.file(n, "prompt.md").write_text(text, "utf-8")
         counters = {**task["counters"], "idle": 0, "nav_away": 0, "send_lookups": 0, "span": task["counters"].get("span", task["round"]) if keep_span else n}
         self.set(round=n, phase="send", sending=0, counters=counters)
@@ -768,10 +869,13 @@ class Worker:
         if end.state != "done" and not task["conv_id"]:
             self.driver.dismiss()  # nothing was sent there, so nobody needs that window
         left = self.ws.abandon()
-        settle(self.ws, self.id)
-        shutil.rmtree(before(self.id), ignore_errors=True)
+        if end.state != "cancelled" or not desk(task):  # half of the work is of use after a timeout, but not to who calls it off
+            self._settle(task)
+        clear(task)
         touched = self.ws.touched()
         lines = [f"状态: {end.state}", "", end.report.strip()]
+        if task["options"].get("low") and task["conv_id"]:
+            lines += ["", "思考强度：这次没能用高档，Gemini 的模型菜单里没有这一档。" + ("用户可以自己运行 `geminidock thinking on` 解锁。" if task["surface"] == "app" else "")]
         if touched:
             lines += ["", "## 改动文件"] + [f"- {p}" for p in sorted(touched)]
             lines += ["", f"完整差异见 {self.dir / 'changes.patch'}", f'撤销改动：`python "{LAUNCHER}" revert {self.id}`']
