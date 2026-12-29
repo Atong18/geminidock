@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 340" width="980" height="340" role="img" aria-label="GeminiDock 工作架构">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#52525B"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#A1A1AA"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="979" height="339" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="22" y="58" width="198" height="148" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 22.5 90 L 22.5 64.0 Q 22.5 58.5 28.0 58.5 L 214.0 58.5 Q 219.5 58.5 219.5 64.0 L 219.5 90 Z" fill="#F4F4F5"/>
+  <line x1="22" y1="90" x2="220" y2="90" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="34" y="66" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="45.0" y="77.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">01</text>
+  <text x="64" y="79" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">主 Agent 派发</text>
+  <text x="34" y="114" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#18181B" font-weight="600">Claude Code / Antigravity</text>
+  <text x="34" y="136" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">Codex / Cursor</text>
+  <rect x="34" y="152" width="174" height="24" rx="4" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="121" y="168" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#27272A" text-anchor="middle">背景 · 目标 · 范围 · 验收</text>
+  <text x="34" y="194" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#71717A">MCP dispatch</text>
+  <line x1="220" y1="132" x2="246" y2="132" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <rect x="248" y="58" width="190" height="148" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 248.5 90 L 248.5 64.0 Q 248.5 58.5 254.0 58.5 L 432.0 58.5 Q 437.5 58.5 437.5 64.0 L 437.5 90 Z" fill="#F4F4F5"/>
+  <line x1="248" y1="90" x2="438" y2="90" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="260" y="66" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="271.0" y="77.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">02</text>
+  <text x="290" y="79" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">GeminiDock 调度</text>
+  <text x="260" y="116" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#18181B">Ultra → Pro → Plus 选号</text>
+  <text x="260" y="140" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">Carbon / Neon · 高思考档</text>
+  <text x="260" y="164" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">改动前留底 · 预跑基线</text>
+  <text x="260" y="188" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#71717A">避让在用窗口 · 锁屏暂停</text>
+  <path d="M 438 132 L 456 132 L 456 80 L 472 80" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+  <path d="M 438 132 L 456 132 L 456 184 L 472 184" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+  <rect x="474" y="36" width="250" height="88" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 474.5 64 L 474.5 42.0 Q 474.5 36.5 480.0 36.5 L 718.0 36.5 Q 723.5 36.5 723.5 42.0 L 723.5 64 Z" fill="#F4F4F5"/>
+  <line x1="474" y1="64" x2="724" y2="64" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="488" y="55" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12" fill="#18181B" font-weight="600">桌面端 · 本地目录 / 工作副本</text>
+  <text x="488" y="85" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">关联目录直改 · 目录外建工作副本</text>
+  <text x="488" y="107" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#27272A">指路 .gemini-task/&lt;id&gt;/brief.md</text>
+  <rect x="474" y="140" width="250" height="88" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 474.5 168 L 474.5 146.0 Q 474.5 140.5 480.0 140.5 L 718.0 140.5 Q 723.5 140.5 723.5 146.0 L 723.5 168 Z" fill="#F4F4F5"/>
+  <line x1="474" y1="168" x2="724" y2="168" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="488" y="159" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12" fill="#18181B" font-weight="600">网页端 · 独立窗口 / .md 附件</text>
+  <text x="488" y="189" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">旧界面直填 · 新界面扩展传 .md 附件</text>
+  <text x="488" y="211" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#71717A">排除 .env、私钥、凭据与 .git</text>
+  <path d="M 724 80 L 740 80 L 740 132 L 756 132" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M 724 184 L 740 184 L 740 132 L 756 132" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+  <rect x="758" y="58" width="200" height="148" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 758.5 90 L 758.5 64.0 Q 758.5 58.5 764.0 58.5 L 952.0 58.5 Q 957.5 58.5 957.5 64.0 L 957.5 90 Z" fill="#F4F4F5"/>
+  <line x1="758" y1="90" x2="958" y2="90" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="770" y="66" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="781.0" y="77.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">03</text>
+  <text x="800" y="79" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">本地留底与验收</text>
+  <text x="770" y="116" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#18181B">受控写入 allow 允许范围</text>
+  <text x="770" y="140" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">跑验收命令（只拦新增失败）</text>
+  <text x="770" y="164" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">生成补丁 · 支持 revert 撤销</text>
+  <text x="770" y="188" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#71717A">对话自动重命名为任务名</text>
+  <rect x="618" y="246" width="152" height="24" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="694" y="262" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B" text-anchor="middle">新增失败打回 &lt;= 3 轮</text>
+  <path d="M 808 206 L 808 258 L 770 258" fill="none" stroke="#A1A1AA" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4 3"/>
+  <path d="M 618 258 L 599 258 L 599 230" fill="none" stroke="#A1A1AA" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4 3" marker-end="url(#arrow-muted)"/>
+  <rect x="342" y="288" width="296" height="26" rx="4" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="352" y="293" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="363.0" y="304.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">04</text>
+  <text x="382" y="305" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#18181B">回传 result.md + changes.patch</text>
+  <path d="M 892 206 L 892 301 L 638 301" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M 342 301 L 121 301 L 121 208" fill="none" stroke="#52525B" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+</svg>

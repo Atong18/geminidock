@@ -2,6 +2,7 @@ import atexit
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -2135,21 +2136,41 @@ class AccountTests(TaskCase):
             self.assertEqual(press("1", OK, "4", OK, OK, "4", menu.QUIT)["default"], "web:Profile 1")
         self.assertEqual(copied, ["chrome://extensions", "web:Profile 1", str(gemini.EXTENSION)])
         self.assertIn("p1@x.com", "".join(screens))
-        self.assertIn("可以用。下一件活：", screens[-2])
+        self.assertIn("就绪 · 当前使用 ", screens[-2])
         screens.clear()
         self.assertEqual(press("2", R, D, L, D, D, OK, D, R, ESC),
                          {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "models": ["Carbon"], "free": True})
         plain = menu._STYLE.sub("", screens[-2])
-        for shown in ("只用网页  只用桌面应用  网页优先  [应用优先]", "[只用这个账号]  用不了才换  轮流", "一次一个  [几个一起]", "先Carbon后Neon  [只用Carbon]  只用Neon  只用Helium", "不用  [也用]"):
+        for shown in (
+            "GeminiDock",
+            "默认账号",
+            "运行位置    仅网页  仅桌面端  网页优先  [桌面优先]",
+            "账号切换    [固定单号]  故障时换  多号轮换",
+            "并发策略    单号串行  [多号并行]",
+            "默认模型    Carbon/Neon  [仅 Carbon]  仅 Neon  仅 Helium",
+            "免费账号    禁用  [允许]",
+            "账号开关    已启用 4 个",
+            "重新扫描",
+            "退出",
+            "↑↓ 移动   ←→ 切换（立即生效）   Enter 进入   Esc 退出",
+        ):
             self.assertIn(shown, plain)
-        self.assertEqual(menu.fields(self.store)[0].line(30), "[应用优先]  ←→ 还有 3 个可选")
-        self.assertIn("现在用不了：", plain)  # only an account that needs the extension
+        self.assertEqual(menu.fields(self.store)[0].line(30), "[桌面优先]  ←→ 还有 3 个可选")
+        self.assertIn("不可用：", plain)  # only an account that needs the extension
         press("7", OK, D, OK, ESC, U, D, ESC)
         self.assertEqual(len(accounts.view(self.store).off), 1)
+        self.assertIn("已启用 3 个，已停用 1 个", menu._STYLE.sub("", screens[-2]))
         for screen in screens:
             for line in screen.replace("\x1b[H\x1b[J", "").split("\r\n"):
                 self.assertLessEqual(menu.width(line), 70, line)
         self.assertEqual([screens[0], screens[-1]], ["\x1b[?1049h\x1b[?25l", "\x1b[?25h\x1b[?1049l"])
+        self.assertEqual([menu.brief(x) for x in ("还没登录", "没有加载出来", "Exception: boom", "套餐不够")],
+                         ["未登录", "页面未加载", "上次打开出错，可重扫", "套餐不支持所选模型"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            menu.print_overview(self.store)
+        for part in ("默认账号", "可选：", "运行 geminidock 打开交互配置。"):
+            self.assertIn(part, buf.getvalue())
 
     def test_a_slow_page_does_not_turn_a_paid_account_into_a_free_one(self):
         """Seen on 28 December 2026: just after unlocking, the plan was still missing behind the name of an Ultra account."""

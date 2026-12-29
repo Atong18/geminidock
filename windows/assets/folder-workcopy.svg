@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" role="img" aria-label="桌面端关联目录与工作副本对比">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#52525B"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#A1A1AA"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="319" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="24" y="18" width="912" height="30" rx="5" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="38" y="37" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">前置操作：桌面端「设置 → 任务 → 已关联的文件夹」只需绑定 1 个常用父目录（如 D:\code）</text>
+  <rect x="24" y="62" width="444" height="238" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 24.5 94 L 24.5 68.0 Q 24.5 62.5 30.0 62.5 L 462.0 62.5 Q 467.5 62.5 467.5 68.0 L 467.5 94 Z" fill="#F4F4F5"/>
+  <line x1="24" y1="94" x2="468" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="38" y="70" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="49.0" y="81.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">01</text>
+  <text x="68" y="83" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">关联目录内项目</text>
+  <text x="454" y="83" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#52525B" text-anchor="end">D:\code\my-app</text>
+  <rect x="42" y="110" width="408" height="52" rx="5" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="56" y="131" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#18181B" font-weight="600">Gemini 桌面端（已挂载 D:\code）</text>
+  <text x="56" y="150" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">输入框仅发一句话指路 .gemini-task/&lt;id&gt;/brief.md</text>
+  <line x1="76" y1="162" x2="76" y2="194" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <line x1="98" y1="196" x2="98" y2="164" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <text x="116" y="184" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">原地读写 · 无需建副本</text>
+  <rect x="42" y="196" width="408" height="86" rx="5" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="56" y="218" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#18181B" font-weight="600">D:\code\my-app\</text>
+  <text x="56" y="242" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#27272A">src\ , tests\</text>
+  <text x="218" y="242" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">直接修改 · 外置留底可 revert</text>
+  <text x="56" y="264" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#27272A">.gemini-task\&lt;id&gt;\</text>
+  <text x="218" y="264" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#52525B">brief.md / report-1.md</text>
+  <rect x="492" y="62" width="444" height="238" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 492.5 94 L 492.5 68.0 Q 492.5 62.5 498.0 62.5 L 930.0 62.5 Q 935.5 62.5 935.5 68.0 L 935.5 94 Z" fill="#F4F4F5"/>
+  <line x1="492" y1="94" x2="936" y2="94" stroke="#E4E4E7" stroke-width="1"/>
+  <rect x="506" y="70" width="22" height="16" rx="3" fill="#18181B"/>
+  <text x="517.0" y="81.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">02</text>
+  <text x="536" y="83" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">其他位置项目</text>
+  <text x="922" y="83" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#52525B" text-anchor="end">E:\work\api</text>
+  <rect x="510" y="108" width="408" height="36" rx="5" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="524" y="130" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#18181B" font-weight="600">原项目  E:\work\api\</text>
+  <text x="904" y="130" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#71717A" text-anchor="end">不在已关联目录内</text>
+  <line x1="534" y1="144" x2="534" y2="168" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <text x="550" y="161" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">过滤 .env / 私钥 / 凭据 / &gt;20 MB（总计 &lt;= 300 MB）</text>
+  <rect x="510" y="170" width="408" height="46" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="524" y="190" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#18181B" font-weight="600">D:\code\geminidock-work\api-a1b2c3\</text>
+  <text x="524" y="207" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">在工作副本内读写与执行，结束后自动删除副本</text>
+  <line x1="534" y1="216" x2="534" y2="240" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <text x="550" y="233" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">校验 allow 范围与期间文件变更</text>
+  <rect x="510" y="242" width="408" height="44" rx="5" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="524" y="260" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#18181B">范围内且未冲突 → 写回原项目，生成 changes.patch</text>
+  <text x="524" y="277" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11" fill="#52525B">越界或冲突 → 不覆盖，保留在 .gemini-task/&lt;id&gt;/left-out</text>
+</svg>

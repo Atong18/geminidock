@@ -2,6 +2,12 @@
 
 本项目所有重要变更均记录于此。
 
+### 优化：重写终端交互配置文案，升级 GitHub 首页、Windows 使用手册与架构配图（2026-12-29 04:43）
+原因：原有 `menu.py` 终端菜单刻意堆砌大白话，带有生硬的伪口语感；同时仓库首页仍停在 0.1.0，`windows/README.md` 按开发顺序堆成长篇纯文字，缺少章节导航与结构图解。
+- **终端交互配置**（`windows/gdock/menu.py`、`windows/tests/test_gdock.py`）：统一改为简洁规范的 CLI 配置文案（`默认账号`、`运行位置`、`账号切换`、`并发策略`、`默认模型`、`免费账号`、`账号开关` 及子页面提示），保持 70 列窄终端兼容并通过全部 190 项单元测试。
+- **仓库首页与使用手册**（`.github/README.md`、`windows/README.md`、`windows/thinking/README.md`）：按 0.2.0 实际能力重新编排安装配置、日常使用、桌面端关联目录与自动工作副本、新版网页界面扩展、账号与运行配置、模型与思考强度、隐私边界及 MCP / CLI / 环境变量速查表，同步对齐新版终端配置术语。
+- **架构与界面配图**（`windows/assets/`）：新增极简中性灰风格的整体工作流程（`how-it-works.svg`）、桌面端关联目录与工作副本对比（`folder-workcopy.svg`）、PowerShell 终端交互配置（`settings-tui.svg`）、多账号分配与运行保护（`account-routing.svg`）四张 SVG 配图。
+
 ### 新增：桌面端思考强度补丁，Windows 版升到 0.2.0（2026-12-29 04:20）
 原因：官方桌面端的任务模式固定用低思考强度，用户要求把解锁它的项目一起带上。
 - **`geminidock thinking status / on / off`**（`windows/thinking/`、`cli.py`）：解锁低、中、高三档并默认用高，`off` 还原。只在用户自己运行时才改桌面端；桌面端有任务没做完时不改。

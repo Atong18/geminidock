@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 380" width="680" height="380" role="img" aria-label="GeminiDock 终端交互配置">
+  <rect x="0.5" y="0.5" width="679" height="379" rx="8" fill="#0C0C0E" stroke="#27272A" stroke-width="1"/>
+  <path d="M 1.0 32.5 L 1.0 8.5 Q 1.0 1.0 8.5 1.0 L 671.5 1.0 Q 679.0 1.0 679.0 8.5 L 679.0 32.5 Z" fill="#18181B"/>
+  <line x1="0.5" y1="32.5" x2="679.5" y2="32.5" stroke="#27272A" stroke-width="1"/>
+  <text x="18" y="21" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11.5" fill="#A1A1AA">PowerShell</text>
+  <text x="660" y="21" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="11" fill="#52525B" text-anchor="end">—   □   ×</text>
+  <text x="24" y="60" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="13.5" fill="#FAFAFA" font-weight="600">GeminiDock</text>
+  <text x="24" y="86" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">就绪 · 当前使用 abc@gmail.com（网页端）</text>
+  <text x="40" y="116" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">默认账号</text>
+  <text x="140" y="116" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#E4E4E7">abc@gmail.com</text>
+  <rect x="16" y="124" width="648" height="22" rx="4" fill="#1E2430"/>
+  <text x="24" y="139" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#F4F4F5" font-weight="600">› 运行位置</text>
+  <text x="140" y="139" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#F4F4F5" font-weight="600">[仅网页]  仅桌面端  网页优先  桌面优先</text>
+  <text x="40" y="162" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">账号切换</text>
+  <text x="140" y="162" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">[固定单号]  故障时换  多号轮换</text>
+  <text x="40" y="185" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">并发策略</text>
+  <text x="140" y="185" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">[单号串行]  多号并行</text>
+  <text x="40" y="208" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">默认模型</text>
+  <text x="140" y="208" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">[Carbon/Neon]  仅 Carbon  仅 Neon  仅 Helium</text>
+  <text x="40" y="231" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">免费账号</text>
+  <text x="140" y="231" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">[禁用]  允许</text>
+  <text x="40" y="254" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">账号开关</text>
+  <text x="140" y="254" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#D4D4D8">已启用 13 个</text>
+  <text x="40" y="277" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">重新扫描</text>
+  <text x="40" y="300" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12.5" fill="#A1A1AA">退出</text>
+  <text x="24" y="334" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12" fill="#A1A1AA">仅网页：在浏览器独立窗口运行，不占用桌面端</text>
+  <text x="24" y="358" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="12" fill="#71717A">↑↓ 移动   ←→ 切换（立即生效）   Enter 进入   Esc 退出</text>
+</svg>

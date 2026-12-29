@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="多账号优先级与运行保护">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#52525B"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 7 4 L 1 6.5 z" fill="#A1A1AA"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="279" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="28" y="34" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">账号分配顺序</text>
+  <text x="124" y="34" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#71717A">同档选空闲 · 单号单任务 · 同号跨端优先浏览器独立窗口</text>
+  <rect x="28" y="50" width="202" height="64" rx="6" fill="#FFFFFF" stroke="#18181B" stroke-width="1.25"/>
+  <rect x="42" y="63" width="20" height="15" rx="3" fill="#18181B"/>
+  <text x="52.0" y="74.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">01</text>
+  <text x="70" y="75" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" fill="#18181B" font-weight="600">Ultra</text>
+  <text x="42" y="99" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">首选档位，空闲即派</text>
+  <line x1="230" y1="82" x2="260" y2="82" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <rect x="262" y="50" width="202" height="64" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="276" y="63" width="20" height="15" rx="3" fill="#18181B"/>
+  <text x="286.0" y="74.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">02</text>
+  <text x="304" y="75" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" fill="#18181B" font-weight="600">Pro</text>
+  <text x="276" y="99" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">Ultra 忙碌或不可用时接替</text>
+  <line x1="464" y1="82" x2="494" y2="82" stroke="#52525B" stroke-width="1.25" marker-end="url(#arrow)"/>
+  <rect x="496" y="50" width="202" height="64" rx="6" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <rect x="510" y="63" width="20" height="15" rx="3" fill="#18181B"/>
+  <text x="520.0" y="74.5" font-family="'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace" font-size="10" fill="#FFFFFF" font-weight="600" text-anchor="middle">03</text>
+  <text x="538" y="75" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" fill="#18181B" font-weight="600">Plus</text>
+  <text x="510" y="99" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">前两档均不可用时接替</text>
+  <line x1="698" y1="82" x2="728" y2="82" stroke="#A1A1AA" stroke-width="1.25" stroke-dasharray="4 3" marker-end="url(#arrow-muted)"/>
+  <rect x="730" y="50" width="202" height="64" rx="6" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="744" y="75" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13" fill="#71717A" font-weight="600">Free（默认禁用）</text>
+  <text x="744" y="99" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#71717A">仅在手动开启允许时参与</text>
+  <line x1="28" y1="136" x2="932" y2="136" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="28" y="162" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">运行期保护</text>
+  <rect x="28" y="178" width="214" height="76" rx="6" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="42" y="206" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">在用窗口 · 避让 3 分钟</text>
+  <text x="42" y="233" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">未发任务自动转其他可用号</text>
+  <rect x="258" y="178" width="214" height="76" rx="6" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="272" y="206" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">系统锁屏 · 暂停不计时</text>
+  <text x="272" y="233" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">顺延截止时间，解锁原号续跑</text>
+  <rect x="488" y="178" width="214" height="76" rx="6" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="502" y="206" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">3 分钟无响应 · 刷新重开</text>
+  <text x="502" y="233" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">仍在生成则续等，丢消息重发</text>
+  <rect x="718" y="178" width="214" height="76" rx="6" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="732" y="206" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#18181B" font-weight="600">触发限额 · 原号报错不换号</text>
+  <text x="732" y="233" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="11.5" fill="#52525B">绝不换号硬刷，故障冷却 1 小时</text>
+</svg>

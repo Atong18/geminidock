@@ -20,7 +20,7 @@ from .errors import GdockError
 from .store import Store
 
 UP, DOWN, LEFT, RIGHT, ENTER, BACK, QUIT = "up", "down", "left", "right", "enter", "back", "quit"
-LABEL = 14  # columns for the name of a setting
+LABEL = 12  # columns for the name of a setting
 EXTENSION_PAGE = "chrome://extensions"
 _STYLE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -56,12 +56,12 @@ def pad(text: str, room: int) -> str:
 
 
 def place(surface: str) -> str:
-    return "桌面应用" if surface == "app" else "网页 " + surface.partition(":")[2]
+    return "桌面端" if surface == "app" else "网页 " + surface.partition(":")[2]
 
 
 def brief(problem: str) -> str:
     """What `View.why_not` says, short enough for a list."""
-    known = (("还没登录", "还没登录"), ("没有加载出来", "页面打不开"), ("Exception", "上次打开出错，可重新扫描"), ("套餐不够", "套餐不够用所选的模型"))
+    known = (("还没登录", "未登录"), ("没有加载出来", "页面未加载"), ("Exception", "上次打开出错，可重扫"), ("套餐不够", "套餐不支持所选模型"))
     return next((short for part, short in known if part in problem), problem)
 
 
@@ -86,21 +86,23 @@ class Field:
 
 def fields(store: Store) -> list[Field]:
     p = accounts.view(store).prefs
-    risky = "。Google 容易把这当成多号刷量"
     sets = [["Carbon", "Neon"], ["Carbon"], ["Neon"], ["Helium"]]
     now = p["models"] or gemini.MODELS
     sets += [now] if now not in sets else []
-    models = [(m, "先" + "后".join(m) if len(m) > 1 else f"只用{m[0]}" if m else "不指定", f"{m[0]} 用不了时才用 {'、'.join(m[1:])}" if len(m) > 1 else "用不了就不跑" if m else "用页面上当前的模型") for m in sets]
-    rotate = [("only", "只用这个账号", "只用上面选的账号，它忙就排队，用不了就停下来告诉你")] if p["default"] else []
-    rotate += [("first", "用不了才换", "先用上面选的账号，用不了才换别的" if p["default"] else "套餐高的优先，用不了才换别的"), ("turns", "轮流", "所有可用的账号轮着来" + risky)]
-    free = [(False, "不用", "只用付费账号"), (True, "也用", "没有付费账号可用时也用免费账号")]
+    models = [(m, "/".join(m) if len(m) > 1 else f"仅 {m[0]}" if m else "跟随页面",
+               f"优先 {m[0]}，不可用时回退 {'、'.join(m[1:])}" if len(m) > 1 else "不可用时不发送" if m else "保持页面当前模型") for m in sets]
+    rotate = [("only", "固定单号", "仅用所选账号；忙碌时排队，异常时暂停提示")] if p["default"] else []
+    rotate += [("first", "故障时换", "优先用所选账号，不可用时换其他账号" if p["default"] else "高套餐优先，不可用时换其他账号"),
+               ("turns", "多号轮换", "在可用账号间轮换（易触发平台多号风控）")]
+    free = [(False, "禁用", "仅使用付费账号"), (True, "允许", "无可用付费账号时允许使用免费账号")]
     out = []
     for name, label, choices, value in (
-            ("where", "在哪里跑", [("web", "只用网页", "在 Chrome 里给账号开独立的 Gemini 窗口，不碰桌面应用"), ("app", "只用桌面应用", "用 Gemini 桌面应用里登录着的那个账号"),
-                               ("auto", "网页优先", "先用网页窗口，都用不了再用桌面应用"), ("app-first", "应用优先", "先用桌面应用，用不了再用网页窗口")], p["where"]),
-            ("rotate", "换不换账号", rotate, p["rotate"]),
-            ("together", "同时跑几个", [(False, "一次一个", "一个账号跑完，下一件才开始"), (True, "几个一起", "几个账号同时跑" + risky)], p["together"]),
-            ("models", "用哪个模型", models, now),
+            ("where", "运行位置", [("web", "仅网页", "在浏览器独立窗口运行，不占用桌面端"), ("app", "仅桌面端", "使用 Gemini 桌面端当前登录的账号"),
+                               ("auto", "网页优先", "优先用浏览器窗口，不可用时换桌面端"), ("app-first", "桌面优先", "优先用桌面端，不可用时换浏览器窗口")], p["where"]),
+            ("rotate", "账号切换", rotate, p["rotate"]),
+            ("together", "并发策略", [(False, "单号串行", "同一时间只跑一个账号，其余任务排队"),
+                                  (True, "多号并行", "多个账号同时跑不同任务（易触发平台多号风控）")], p["together"]),
+            ("models", "默认模型", models, now),
             ("free", "免费账号", free[1:] if accounts.ALLOW_FREE else free, accounts.view(store).free())):
         out.append(Field(name, label, choices, next((n for n, c in enumerate(choices) if c[0] == value), 0)))
     return out
@@ -116,7 +118,7 @@ def account_rows(store: Store) -> list[dict]:
         windows.sort(key=lambda s: (bool(v.why_not(s, "chat")), (s == "app") != app_first))
         s = windows[0]
         r, why = v.rows.get(s, {}), v.why_not(s, "chat")
-        state = "要先装扩展" if r.get("needs_extension") else "还没识别" if not r.get("scanned") and s not in v.off else brief(why) or "可用"
+        state = "需安装扩展" if r.get("needs_extension") else "未识别" if not r.get("scanned") and s not in v.off else brief(why) or "可用"
         shown = [w for w in windows if v.rows.get(w, {}).get("scanned")] or windows[:1]
         out.append({"surface": s, "windows": windows, "place": "、".join(map(place, shown)), "mail": who[s]["mail"], "name": who[s]["name"], "plan": r.get("plan", ""), "state": state,
                     "why": why, "needs_extension": bool(r.get("needs_extension")), "default": any(map(v.is_default, windows)), "on": any(w not in v.off for w in windows)})
@@ -132,16 +134,16 @@ def status(store: Store, full: bool = False) -> str:
     the person's own terminal."""
     v, goes, trouble = accounts.view(store), accounts.next_up(store), accounts.default_trouble(store)
     if not goes:
-        return f"现在用不了：{trouble or '没有能用的账号，试试重新扫描'}"
+        return f"不可用：{trouble or '无可用账号，请重新扫描'}"
     who = (accounts.people(store)[goes]["mail"] if full else "") or v.rows.get(goes, {}).get("label", "") or goes
-    return f"可以用。下一件活：{who}，{'桌面应用' if goes == 'app' else '网页窗口'}" + (f"。{trouble}" if trouble else "")
+    return f"就绪 · 当前使用 {who}（{'桌面端' if goes == 'app' else '网页端'}）" + (f" · {trouble}" if trouble else "")
 
 
 def chosen(store: Store, full: bool = False) -> str:
     """The account that was picked, in words."""
     v = accounts.view(store)
     s = v.prefs["default"]
-    return (accounts.people(store).get(s, {}).get("mail") if full else "") or v.rows.get(s, {}).get("label", "") or place(s) if s else "不固定，套餐高的优先"
+    return (accounts.people(store).get(s, {}).get("mail") if full else "") or v.rows.get(s, {}).get("label", "") or place(s) if s else "自动（高套餐优先）"
 
 
 class Menu:
@@ -156,7 +158,7 @@ class Menu:
         top = [fit(head, columns - 2), ""] if head else []
         room = max(3, lines - len(notes) - len(top) - 6)
         first = max(0, min((at or 0) - room // 2, len(rows) - room))
-        body = [f"\x1b[1m{title}\x1b[0m", "", *top]
+        body = [f"\x1b[1m{fit(title, columns - 2)}\x1b[0m", "", *top]
         for n, row in enumerate(rows[first:first + room], first):
             row = row if "\x1b" in row else fit(row, columns - 4)  # rows with colours are made to fit already
             body.append(f"\x1b[36m› {row}\x1b[0m" if n == at else f"  {row}")
@@ -197,12 +199,12 @@ class Menu:
             pages = {0: self.pick_default, len(options) + 1: self.switches, len(options) + 2: self.rescan}
             last = len(options) + 3
             room = self.size()[0] - 4 - LABEL
-            lines = [f"{pad('用哪个账号', LABEL)}{fit(chosen(self.store, full=True), room)}", *(pad(f.label, LABEL) + f.line(room, colour=True) for f in options),
-                     f"{pad('开关账号', LABEL)}{len(rows) - off} 个参与" + (f"，{off} 个停用" if off else ""), pad("重新扫描", LABEL), "退出"]
+            lines = [f"{pad('默认账号', LABEL)}{fit(chosen(self.store, full=True), room)}", *(pad(f.label, LABEL) + f.line(room, colour=True) for f in options),
+                     f"{pad('账号开关', LABEL)}已启用 {len(rows) - off} 个" + (f"，已停用 {off} 个" if off else ""), pad("重新扫描", LABEL), "退出"]
             field = options[at - 1] if 0 < at <= len(options) else None
             about = field.choices[field.now][1] + "：" + field.choices[field.now][2] if field else {
-                0: "按 Enter 换一个账号", len(options) + 1: "按 Enter 选择哪些账号可以接活", len(options) + 2: "按 Enter 开始。换了登录账号或套餐以后用"}.get(at, "")
-            self.draw("GeminiDock 设置", lines, at, [about, "", "↑↓ 选一行   ←→ 换选项，马上生效   Enter 打开   Esc 退出"], status(self.store, full=True))
+                0: "Enter 选择默认账号", len(options) + 1: "Enter 启用或停用指定账号", len(options) + 2: "Enter 重新识别浏览器与桌面端账号"}.get(at, "")
+            self.draw("GeminiDock", lines, at, [about, "", "↑↓ 移动   ←→ 切换（立即生效）   Enter 进入   Esc 退出"], status(self.store, full=True))
             key = self.key()
             if key == QUIT:
                 raise KeyboardInterrupt
@@ -219,11 +221,11 @@ class Menu:
                     elif at in pages and key == ENTER:
                         pages[at]()
                 except GdockError as exc:
-                    self.choose(str(exc), ["知道了"])
+                    self.choose(str(exc), ["确定"])
 
     def pick_default(self) -> None:
         rows = account_rows(self.store)
-        picked = self.choose("用哪个账号（● 是现在用的）", [("○" if any(a["default"] for a in rows) else "●") + " 不固定，套餐高的优先", *map(account_line, rows)], next((n for n, a in enumerate(rows, 1) if a["default"]), 0))
+        picked = self.choose("选择默认账号", [("○" if any(a["default"] for a in rows) else "●") + " 自动（高套餐优先）", *map(account_line, rows)], next((n for n, a in enumerate(rows, 1) if a["default"]), 0))
         if picked is None:
             return
         accounts.set_prefs(self.store, default=rows[picked - 1]["surface"] if picked else "")
@@ -239,9 +241,9 @@ class Menu:
                 return
             who = row["mail"] or place(surface)
             if row["needs_extension"]:
-                steps = ["在 chrome://extensions 右上角打开「开发者模式」，点「加载已解压的扩展程序」，再选扩展文件夹：", str(gemini.EXTENSION)]
-                picked = self.choose(f"{who} 用的是 Gemini 新界面，要先装一次小扩展",
-                                     ["打开这个账号的 Chrome（扩展页地址已复制，粘到地址栏）", "复制扩展文件夹的路径", "装好了，检查一下", "以后再说"], at, steps)
+                steps = ["chrome://extensions 开启「开发者模式」→「加载已解压的扩展程序」：", str(gemini.EXTENSION)]
+                picked = self.choose(f"{who} 为新版网页界面，需安装扩展",
+                                     ["打开该账号 Chrome（已复制扩展页地址）", "复制扩展目录路径", "已安装，重新检测", "返回"], at, steps)
                 if picked in (0, 1):
                     at = picked + 1
                     copy(EXTENSION_PAGE if picked == 0 else str(gemini.EXTENSION))
@@ -250,20 +252,20 @@ class Menu:
                     continue
                 again = picked == 2
             else:
-                again = self.choose(f"{who} 现在用不了", ["重新检查一次", "以后再说"], notes=[row["why"]]) == 0
+                again = self.choose(f"{who} 当前不可用", ["重新检测", "返回"], notes=[row["why"]]) == 0
             if not again:
                 return
-            self.draw(f"正在检查 {who} …", [], None, ["会打开它的 Gemini 窗口看一眼，不发送消息"])
+            self.draw(f"正在检测 {who} …", [], None, ["读取窗口状态，不发送消息"])
             seen = accounts.inspect(self.store, row["surface"], enroll=True, limit=60)
             if seen.get("busy"):
-                self.choose(seen["problem"], ["知道了"])
+                self.choose(seen["problem"], ["确定"])
 
     def switches(self) -> None:
         at, order = 0, [a["windows"] for a in account_rows(self.store)]  # rows stay where they are while they are switched
         while True:
             now = {a["surface"]: a for a in account_rows(self.store)}
             rows = [next(now[s] for s in windows if s in now) for windows in order]
-            picked = self.choose("哪些账号参与（Enter 切换）", [f"{'[√]' if a['on'] else '[ ]'} {account_line(a)}" for a in rows], at)
+            picked = self.choose("启用 / 停用账号（Enter 切换）", [f"{'[√]' if a['on'] else '[ ]'} {account_line(a)}" for a in rows], at)
             if picked is None:
                 return
             at = picked
@@ -272,15 +274,16 @@ class Menu:
 
     def rescan(self) -> None:
         lines: list[str] = []
+        hint = ["逐个读取窗口状态，不发送消息（每个约 10 秒）   Ctrl+C 停止"]
 
         def seen(surface: str, result: dict) -> None:
             lines.append(f"{pad(place(surface), 18)}{result.get('plan') or '套餐未知' if result['ready'] else result['problem']}")
-            self.draw("正在扫描账号 …", lines, None, ["会逐个打开窗口看一眼，不发送消息，每个约 10 秒   Ctrl+C 停止"])
-        self.draw("正在扫描账号 …", [], None, ["会逐个打开窗口看一眼，不发送消息，每个约 10 秒   Ctrl+C 停止"])
+            self.draw("正在扫描账号 …", lines, None, hint)
+        self.draw("正在扫描账号 …", [], None, hint)
         try:
             out = api.list_accounts(self.store, rescan=True, budget=float("inf"), progress=seen)
         except KeyboardInterrupt:
-            out = {"note": "已停止，下次会接着扫"}
+            out = {"note": "已停止，下次继续扫描"}
         self.choose("扫描结果", ["返回"], notes=[*lines, *([out["note"]] if out.get("note") else [])])
 
 
@@ -311,8 +314,8 @@ def print_overview(store: Store) -> None:
     full = interactive()
     print(status(store, full))
     print()
-    print(f"{pad('用哪个账号', LABEL)}{chosen(store, full)}")
+    print(f"{pad('默认账号', LABEL)}{chosen(store, full)}")
     for f in fields(store):
         others = "、".join(text for n, (_, text, _) in enumerate(f.choices) if n != f.now)
-        print(f"{pad(f.label, LABEL)}{pad(f.choices[f.now][1], 18)}" + (f"还可以选：{others}" if others else ""))
-    print("\n要改就输入 geminidock 打开菜单，用方向键选。")
+        print(f"{pad(f.label, LABEL)}{pad(f.choices[f.now][1], 18)}" + (f"可选：{others}" if others else ""))
+    print("\n运行 geminidock 打开交互配置。")
