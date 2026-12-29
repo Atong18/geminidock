@@ -14,7 +14,7 @@ from pathlib import Path
 from . import accounts, engine, gemini
 from .bridge import BRIDGE_EXE
 from .errors import BadRequest, GdockError
-from .protocol import check_brief, first_message, next_message, render_brief
+from .protocol import check_brief, first_message, folder_file, folder_message, next_message, render_brief, task_title
 from .store import ACTIVE, AUTO, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
 from .workspace import TASK_ROOT, Workspace
 
@@ -38,8 +38,21 @@ def _same(root: Path, paths: list[str]) -> list[str]:
     return sorted({os.path.normcase(os.path.realpath(root / p)) for p in paths})
 
 
+def _parse_models(model: str | None) -> list[str] | None:
+    if model is None:
+        return None
+    items, seen = [], set()
+    for raw in model.split(","):
+        m = raw.strip()
+        k = gemini.model_key(m) if m else ""
+        if k and k not in seen:
+            items.append(m)
+            seen.add(k)
+    return items or None
+
+
 def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow=None, checks=None, surface: str = "auto", mode: str = "task",
-             timeout_min: float = 40, apply: bool = True, worker=start_worker) -> dict:
+             model: str | None = None, timeout_min: float = 40, apply: bool = True, title: str = "", worker=start_worker) -> dict:
     root = Path(dir.strip()).expanduser()
     if not root.is_absolute():  # a missing folder would otherwise mean wherever this server was started
         raise BadRequest(f"dir 要写项目目录的绝对路径，收到 {dir!r}")
@@ -56,6 +69,8 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
     asked = surface
     gemini.check_surface(surface)
     files, allow, checks = _clean(files), _clean(allow), _clean(checks)
+    models = _parse_models(model)
+    wanted = models or accounts.view(store).prefs["models"] or None  # what the person set counts unless the task says otherwise
     text = render_brief(brief)
     if allow:
         text += "\n\n## 允许修改的路径\n" + "\n".join(f"- {a}" for a in allow)
@@ -65,26 +80,32 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         text += "\n\n（本次改动只作为提案保存，不会写入项目。）"
 
     same = [os.path.normcase(str(root)), render_brief(brief), mode, apply, _same(root, files), _same(root, allow), checks]
+    if models is not None:
+        same.append([gemini.model_key(m) for m in models])
     key = hashlib.sha256(repr(same).encode()).hexdigest()
     task_id = time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     task_dir = root / TASK_ROOT / task_id
     duplicate = next((t for t in store.recent(200, active_only=True) if t["key"] == key), None)
     created = False
     if duplicate is None:
-        surface, spread = _choose(store, surface, mode, warnings)
+        surface, spread = _choose(store, surface, mode, warnings, models=wanted)
         ws = Workspace(root, task_dir, allow)
         packed, included, notes = ws.pack(files, PROMPT_BUDGET - len(text) - 12_000)
         if notes:
             packed += "\n\nNot included:\n- " + "\n- ".join(notes)
-        message = first_message(task_id, text, ws.describe(), packed)
+        title = task_title(title, brief["goal"])
+        message = first_message(task_id, text, ws.describe(), packed, title)
         task_dir.mkdir(parents=True)
         with contextlib.suppress(FileExistsError), open(task_dir.parent / ".gitignore", "x") as fh:
             fh.write("*\n")  # keeps the task folder out of `git status` without touching the repository's own settings
         (task_dir / "brief.md").write_text(text + "\n", "utf-8")
         (task_dir / "round-1.prompt.md").write_text(message, "utf-8")
         now = time.time()
+        options = {"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min, "auto": asked == AUTO, "files": files, "title": title}
+        if wanted:
+            options["models"] = wanted
         task, created = store.add(dict(task_id=task_id, key=key, dir=str(root), task_dir=str(task_dir), surface=surface, mode=mode, state="queued",
-                                       created=now, heartbeat=now, options={"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min, "auto": asked == AUTO}))
+                                       created=now, heartbeat=now, options=options))
         duplicate = None if created else task
         if not created:  # another caller dispatched the same brief in this very moment
             shutil.rmtree(task_dir, ignore_errors=True)
@@ -100,20 +121,21 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
     return out
 
 
-def _choose(store: Store, surface: str, mode: str, warnings: list[str]) -> tuple[str, bool]:
+def _choose(store: Store, surface: str, mode: str, warnings: list[str], models: list[str] | None = None) -> tuple[str, bool]:
     """Where a new task goes. Second value: the worker picks the account when the task's turn comes."""
-    known, fallback = accounts.view(store), gemini.check_surface(AUTO)
+    known = accounts.view(store)
+    fallback = known.prefs["default"] or ("web" if known.prefs["where"] == "web" else gemini.check_surface(AUTO))
     if surface != AUTO:
         plan = known.rows.get(surface, {}).get("plan")
-        if plan is not None and accounts.rank(plan) == 0 and not accounts.ALLOW_FREE:
+        if plan is not None and accounts.rank(plan) == 0 and not known.free():
             raise GdockError(f"{surface} 是免费账号（或没读到套餐），已禁止使用。请换一个付费账号")
         return surface, False
     if not known.managed:
         if known.barred(fallback):
             raise GdockError("有账号被停用，但账号还没扫描完。先用 accounts 扫描完，或者用 surface 点名一个账号")
         return fallback, False
-    if not known.choices(mode):
-        raise GdockError("没有能接这个任务的账号：" + "；".join(f"{s} {known.why_not(s, mode)}" for s in known.names) + "。处理好后用 accounts 重新扫描（rescan），或者用 surface 点名一个账号")
+    if not known.choices(mode, models=models):
+        raise GdockError("没有能接这个任务的账号：" + "；".join(f"{s} {known.why_not(s, mode, models) or known.passed_over(s)}" for s in known.names) + "。处理好后用 accounts 重新扫描（rescan），或者用 surface 点名一个账号")
     new = known.unscanned()
     if new:
         warnings.append(f"这些浏览器用户是新加的或换了登录账号：{'、'.join(new)}。用 accounts 重新扫描（rescan）后才会参与自动分配")
@@ -137,6 +159,8 @@ def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, 
     if timeout_min:
         opts["timeout_min"] = timeout_min
     ws = Workspace(Path(task["dir"]), Path(task["task_dir"]), opts.get("allow"))
+    if engine.in_folder(task):
+        return _reopen(store, task, opts, ws, text, _clean(files), worker)
     body = "Follow-up on the same task. Everything from earlier in this conversation still applies.\n\n# Request\n" + text.strip()
     touched = sorted(ws.touched())
     if touched:
@@ -146,10 +170,19 @@ def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, 
         body += "\n\n# Current file contents\n" + packed
     if notes:
         body += "\n\nNot included:\n- " + "\n- ".join(notes)
-    n = task["round"] + 1
+    return _reopen(store, task, opts, ws, body, [], worker)
+
+
+def _reopen(store: Store, task: dict, opts: dict, ws: Workspace, body: str, files: list[str], worker) -> dict:
+    task_id, n = task["task_id"], task["round"] + 1
     # The task row names the file to send, so of two follow-ups at once exactly one counts.
-    prompt = Path(task["task_dir"]) / f"round-{n}.prompt.{uuid.uuid4().hex[:6]}.md"
-    prompt.write_text(next_message(task_id, n, body), "utf-8")
+    own = uuid.uuid4().hex[:6]
+    prompt = Path(task["task_dir"]) / f"round-{n}.prompt.{own}.md"
+    if engine.in_folder(task):
+        (prompt.parent / f"round-{n}-{own}.md").write_text(folder_file(body, n, opts.get("apply", True), files), "utf-8")
+        prompt.write_text(folder_message(task_id, n, opts.get("inside", ""), f"round-{n}-{own}.md", opts.get("title", "")), "utf-8")
+    else:
+        prompt.write_text(next_message(task_id, n, body, opts.get("title", "")), "utf-8")
     opts["prompts"] = {**opts.get("prompts", {}), str(n): prompt.name}
     if not store.reopen(task_id, n - 1, round=n, phase="send", sending=0, deadline=0, options=opts, counters={"span": n}, message="排队中"):
         prompt.unlink(missing_ok=True)
@@ -185,7 +218,7 @@ def _need(store: Store, task_id: str) -> dict:
 
 def summary(store: Store, task: dict, full: bool = False) -> dict:
     ended = task["finished"] or time.time()
-    out = {"task_id": task["task_id"], "state": task["state"], "message": task["message"], "dir": task["dir"], "surface": task["surface"],
+    out = {"task_id": task["task_id"], "title": task["options"].get("title", ""), "state": task["state"], "message": task["message"], "dir": task["dir"], "surface": task["surface"],
            "round": task["round"], "elapsed_sec": round(ended - (task["started"] or task["created"]))}
     plan = accounts.view(store).rows.get(task["surface"], {}).get("plan")
     if plan:
@@ -236,7 +269,10 @@ def cancel(store: Store, task_id: str) -> dict:
     store.update(task_id, cancel=1)  # whoever runs this task next, also after a crash here, ends it
     me = uuid.uuid4().hex
     if store.take_lease(task_id, me):  # it has no living worker, which may have died while writing files
-        left = Workspace(Path(task["dir"]), Path(task["task_dir"])).abandon()
+        ws = Workspace(Path(task["dir"]), Path(task["task_dir"]), task["options"].get("allow"))
+        left = ws.abandon()
+        engine.settle(ws, task_id)
+        shutil.rmtree(engine.before(task_id), ignore_errors=True)
         store.update(task_id, me, state="cancelled", owner="", finished=time.time(), message="已取消" + (f"，这些文件没能恢复，请检查：{'、'.join(left)}" if left else ""))
     else:
         end = time.monotonic() + 20
@@ -256,7 +292,7 @@ def revert(store: Store, task_id: str) -> dict:
 
 def check(store: Store, surface: str = "auto") -> dict:
     """Look at the environment without sending anything."""
-    surface = gemini.check_surface(surface)
+    surface = gemini.check_surface(surface) if surface != AUTO else accounts.view(store).prefs["default"] or gemini.check_surface(AUTO)
     out = {"surface": surface, "bridge": BRIDGE_EXE.exists(), "app": str(gemini.app_path() or ""), "browser": str(gemini.browser_path() or ""), "state_dir": str(STATE_DIR)}
     if not out["bridge"]:
         return {**out, "ready": False, "problem": "缺少 uia-bridge.exe，先运行 windows\\build.ps1"}
@@ -265,6 +301,23 @@ def check(store: Store, surface: str = "auto") -> dict:
         return {**out, **seen}
     return {**out, "ready": True, "account": seen["label"] or "（页面未显示）", "plan": seen["plan"] or "（页面未显示）", "model": seen["model"],
             "task_mode": "未知（窗口停在一个已有对话里）" if seen["task_mode"] is None else seen["task_mode"], "conversation": seen["conversation"]}
+
+
+def settings(store: Store, *, default: str | None = None, where: str | None = None, rotate: str | None = None, together: bool | None = None, model: str | None = None,
+             free: bool | None = None) -> dict:
+    """What the person chose, after changing what is given. `default` is a surface, or a name or address that `accounts.find` knows."""
+    changes = {k: v for k, v in (("where", where), ("rotate", rotate), ("together", together), ("free", free)) if v is not None}
+    if default is not None:
+        changes["default"] = "" if default.strip().casefold() in ("", "auto", "自动") else accounts.find(store, default)
+    if model is not None:
+        changes["models"] = [] if model.strip().casefold() == "auto" else _parse_models(model) or []
+    if changes:
+        accounts.set_prefs(store, **changes)
+    v = accounts.view(store)
+    out = {"default": v.prefs["default"] or "auto", "default_account": v.rows.get(v.prefs["default"], {}).get("label", ""), "where": v.prefs["where"], "rotate": v.prefs["rotate"], "together": v.prefs["together"],
+           "model": ",".join(v.prefs["models"] or gemini.MODELS), "free": v.free(), "next": accounts.next_up(store)}
+    note = accounts.default_trouble(store)
+    return {**out, "note": note} if note else out
 
 
 def list_accounts(store: Store, rescan: bool = False, enable=None, disable=None, budget: float = 45, progress=lambda surface, seen: None) -> dict:
@@ -276,10 +329,13 @@ def list_accounts(store: Store, rescan: bool = False, enable=None, disable=None,
             if name not in accounts.surfaces():
                 raise BadRequest(f"没有这个账号：{name}。可选：{'、'.join(accounts.surfaces())}")
             accounts.switch(store, name, on)
-    still_open = []
+    still_open, waiting = [], ""
 
     def seen(surface: str, result: dict) -> None:
+        nonlocal waiting
         progress(surface, result)
+        if result.get("busy"):
+            waiting = result["problem"]
         if result.get("left_open"):
             still_open.append(surface)
     left = accounts.scan(store, budget, progress=seen) if rescan or not accounts.view(store).managed else 0
@@ -288,7 +344,7 @@ def list_accounts(store: Store, rescan: bool = False, enable=None, disable=None,
         out["left_open"] = still_open
     if left:
         out["remaining"] = left
-        out["note"] = f"还有 {left} 个没识别完，用 rescan=true 再调用一次会接着扫描。"
+        out["note"] = f"还有 {left} 个没识别完（{waiting}），过一会儿再用 rescan=true 接着扫描。" if waiting else f"还有 {left} 个没识别完，用 rescan=true 再调用一次会接着扫描。"
     elif accounts.view(store).unscanned():
         out["note"] = "有新加的或换了登录账号的浏览器用户，用 rescan=true 重新扫描。"
     return out

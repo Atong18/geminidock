@@ -19,12 +19,12 @@ tempfile.tempdir = tempfile.mkdtemp(prefix="gdock-tests-")  # everything below g
 atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 os.environ["GEMINIDOCK_STATE_DIR"] = tempfile.mkdtemp(prefix="gdock-test-state-")
 
-from fake_gemini import REPORT, FakeBridge, FakeGemini, block, done  # noqa: E402
-from gdock import accounts, api, engine, gemini, mcp, setup, store, workspace  # noqa: E402
+from fake_gemini import REPORT, FakeBridge, FakeGemini, NewGemini, block, done  # noqa: E402
+from gdock import accounts, api, engine, folders, gemini, mcp, menu, setup, store, workspace  # noqa: E402
 from gdock.bridge import Bridge, BridgeDead  # noqa: E402
-from gdock.errors import BadRequest, GdockError, LeaseLost  # noqa: E402
+from gdock.errors import AccountChanged, BadRequest, GdockError, LeaseLost  # noqa: E402
 from gdock.page import decode_code, read_page  # noqa: E402
-from gdock.protocol import check_brief, parse_answer, parse_brief  # noqa: E402
+from gdock.protocol import check_brief, folder_message, parse_answer, parse_brief, whose  # noqa: E402
 from gdock.store import LEASE_SECONDS, Store  # noqa: E402
 from gdock.workspace import Workspace, matches  # noqa: E402
 
@@ -53,7 +53,14 @@ class PageTests(unittest.TestCase):
         self.assertEqual((page.new_chat, page.signed_out), (0, True))
 
     def test_experimental_layout_is_recognised(self):
-        self.assertTrue(read_page([{"i": 0, "type": "button", "name": "Selected model: Hydrogen", "aid": "base-ui-_r_b_"}]).unsupported)
+        page = [{"i": 0, "type": "button", "name": "Selected model: Hydrogen", "aid": "base-ui-_r_b_"}, {"i": 1, "type": "edit", "name": "Ask Gemini", "value": "\n"}]
+        self.assertTrue(read_page(page).unsupported)
+        self.assertEqual(read_page(page).model, "Hydrogen")
+        with_helper = read_page([*page, {"i": 2, "type": "edit", "name": "GeminiDock relay", "aid": "geminidock-relay"}])
+        self.assertEqual((with_helper.unsupported, with_helper.editor, with_helper.relay, with_helper.draft), (False, 1, 2, ""))
+        self.assertFalse(read_page(page[:1]).unsupported)  # a menu hides both for as long as it is open
+        old = [{"i": 0, "type": "edit", "name": "Ask", "cls": "ql-editor ql-blank"}, {"i": 1, "type": "edit", "name": "GeminiDock relay", "aid": "geminidock-relay"}]
+        self.assertEqual((read_page(old).editor, read_page(old).relay), (0, None))
 
     def test_plan_and_model(self):
         """Wordings seen on real accounts."""
@@ -76,6 +83,199 @@ class PageTests(unittest.TestCase):
     def test_code_newlines(self):
         self.assertEqual(decode_code("\na\n\nb\n\n\nc\n\n\n\n\nd\n\n"), "a\nb\n\nc\n\n\n\nd")
         self.assertEqual(decode_code("a\nb\n\nc"), "a\nb\n\nc")
+
+    def test_helium_and_choose_model_suffix(self):
+        for name, model in (
+            ("Neon, Choose model", "Neon"),
+            ("Helium, Select model", "Helium"),
+            ("Open mode picker, currently Neon High, Choose model", "Neon High"),
+            ("4 氦, 选择模式", "4 氦"),
+            ("Save, Choose model", ""),
+        ):
+            self.assertEqual(read_page([{"i": 0, "type": "button", "name": name}]).model, model, name)
+        page = read_page([
+            {"i": 0, "type": "radio", "name": "4 Helium", "selected": True},
+            {"i": 1, "type": "radio", "name": "4 氦"},
+        ])
+        self.assertEqual(len(page.model_options), 2)
+
+    def test_dialog_and_upsell_are_bounded_by_rect(self):
+        items = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [100, 100, 400, 300]},
+            {"i": 1, "type": "text", "name": "要删除对话吗？", "rect": [120, 130, 200, 30]},
+            {"i": 2, "type": "button", "name": "取消", "rect": [220, 320, 80, 36]},
+            {"i": 3, "type": "button", "name": "删除", "rect": [320, 320, 80, 36]},
+            {"i": 4, "type": "text", "name": "Gemini", "rect": [0, 0, 1200, 800]},
+            {"i": 5, "type": "button", "name": "Skip", "rect": [900, 20, 60, 30]},
+            {"i": 6, "type": "button", "name": "Main menu", "rect": [12, 12, 40, 40]},
+        ]
+        page = read_page(items)
+        self.assertEqual(page.dialog, "要删除对话吗？ / 取消 / 删除")
+        self.assertIsNone(page.decline)
+        self.assertEqual([n for _, n in page.consent_buttons], ["取消", "删除"])
+        upsell_items = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container upsell-sheet", "rect": [100, 100, 400, 300]},
+            {"i": 1, "type": "button", "name": "Not now", "rect": [200, 300, 80, 36]},
+            {"i": 2, "type": "button", "name": "Not now", "rect": [900, 20, 80, 36]},
+        ]
+        self.assertEqual(read_page(upsell_items).upsell, 1)
+
+    def test_header_upsell_separate_consent_and_degenerate_rects(self):
+        header_and_consent = [
+            {"i": 0, "type": "button", "name": "Upgrade", "cls": "upsell-button", "rect": [1100, 12, 120, 36]},
+            {"i": 1, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [300, 200, 500, 300]},
+            {"i": 2, "type": "text", "name": "Hand off tasks to Gemini", "rect": [320, 230, 300, 30]},
+            {"i": 3, "type": "button", "name": "No thanks", "rect": [420, 420, 100, 36]},
+            {"i": 4, "type": "button", "name": "Continue", "rect": [540, 420, 100, 36]},
+        ]
+        p = read_page(header_and_consent)
+        self.assertTrue(p.consent)
+        self.assertIsNone(p.upsell)
+        self.assertIsNone(p.decline)
+        self.assertIn("Hand off tasks to Gemini", p.dialog)
+
+        separate_dialogs = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container upsell-sheet", "rect": [100, 100, 300, 200]},
+            {"i": 1, "type": "button", "name": "Not now", "rect": [150, 240, 80, 36]},
+            {"i": 2, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [500, 200, 400, 300]},
+            {"i": 3, "type": "text", "name": "Hand off tasks to Gemini", "rect": [520, 230, 200, 30]},
+            {"i": 4, "type": "button", "name": "Continue", "rect": [600, 420, 80, 36]},
+        ]
+        p2 = read_page(separate_dialogs)
+        self.assertTrue(p2.consent)
+        self.assertIsNone(p2.upsell)
+        self.assertIn("Hand off tasks to Gemini", p2.dialog)
+
+        zero_rect_leak = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [300, 200, 500, 300]},
+            {"i": 1, "type": "text", "name": "要删除对话吗？", "rect": [320, 230, 200, 30]},
+            {"i": 2, "type": "text", "name": "Mini chat now opens with Alt + G.", "rect": [0, 0, 0, 0]},
+        ]
+        self.assertEqual(read_page(zero_rect_leak).dialog, "要删除对话吗？")
+
+        degenerate_container = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [0, 0, 0, 0]},
+            {"i": 1, "type": "group", "cls": "mat-mdc-dialog-title", "rect": [320, 220, 300, 40]},
+            {"i": 2, "type": "text", "name": "确认操作", "rect": [330, 225, 100, 30]},
+            {"i": 3, "type": "button", "name": "Continue", "rect": [500, 420, 100, 36]},
+        ]
+        p3 = read_page(degenerate_container)
+        self.assertEqual([n for _, n in p3.consent_buttons], ["Continue"])
+
+        upsell_and_confirm = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container upsell-sheet", "rect": [100, 100, 300, 200]},
+            {"i": 1, "type": "button", "name": "Not now", "rect": [150, 240, 80, 36]},
+            {"i": 2, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [500, 200, 400, 300]},
+            {"i": 3, "type": "text", "name": "要删除对话吗？", "rect": [520, 230, 200, 30]},
+            {"i": 4, "type": "button", "name": "取消", "rect": [600, 420, 80, 36]},
+        ]
+        p4 = read_page(upsell_and_confirm)
+        self.assertEqual(p4.upsell, 1)
+        self.assertIn("要删除对话吗？", p4.dialog)
+
+    def test_selected_conversations_are_tracked(self):
+        items = [
+            {"i": 0, "type": "link", "name": "pinned", "value": "https://gemini.google.com/app/1111111111111111"},
+            {"i": 1, "type": "link", "name": "current", "value": "https://gemini.google.com/app/2222222222222222", "selected": True},
+        ]
+        page = read_page(items)
+        self.assertEqual(page.selected_conversations, {"2222222222222222"})
+
+    def test_dialog_small_upsell_child_unbounded_second_dialog_and_scrollable_dialog(self):
+        small_upsell_in_dialog = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [100, 100, 400, 300]},
+            {"i": 1, "type": "group", "cls": "upsell-badge", "rect": [120, 120, 24, 24]},
+            {"i": 2, "type": "text", "name": "要删除对话吗？", "rect": [120, 160, 200, 30]},
+            {"i": 3, "type": "button", "name": "Not now", "rect": [220, 320, 80, 36]},
+        ]
+        p = read_page(small_upsell_in_dialog)
+        self.assertIsNone(p.upsell)
+        self.assertEqual(p.dialog, "要删除对话吗？ / Not now")
+
+        second_unbounded = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container upsell-sheet", "rect": [100, 100, 300, 200]},
+            {"i": 1, "type": "button", "name": "Not now", "rect": [150, 240, 80, 36]},
+            {"i": 2, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [0, 0, 0, 0]},
+            {"i": 3, "type": "text", "name": "确认删除这条记录", "rect": [520, 230, 200, 30]},
+            {"i": 4, "type": "button", "name": "取消", "rect": [600, 420, 80, 36]},
+        ]
+        p2 = read_page(second_unbounded)
+        self.assertEqual(p2.upsell, 1)
+        self.assertEqual(p2.dialog, "确认删除这条记录 / 取消")
+
+        scrollable_dialog = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [300, 200, 500, 300]},
+            {"i": 1, "type": "text", "name": "长说明文本", "rect": [320, 230, 460, 400]},
+            {"i": 2, "type": "button", "name": "Continue", "rect": [540, 480, 100, 40]},
+            {"i": 3, "type": "text", "name": "Gemini", "rect": [0, 0, 1200, 800]},
+            {"i": 4, "type": "button", "name": "Below", "rect": [400, 700, 80, 36]},
+        ]
+        p3 = read_page(scrollable_dialog)
+        self.assertEqual(p3.dialog, "长说明文本 / Continue")
+        self.assertEqual([n for _, n in p3.consent_buttons], ["Continue"])
+
+        sidebar_items = [
+            {"i": 0, "type": "group", "name": "Side Navigation", "cls": "sidenav-open", "rect": [0, 54, 432, 1000]},
+            {"i": 1, "type": "group", "cls": "top-action-list-scrollable", "scrollable": True, "scroll_pct": 0.0, "rect": [12, 200, 408, 240]},
+            {"i": 2, "type": "text", "name": "Conversation with Gemini", "cls": "cdk-visually-hidden", "scrollable": True, "scroll_pct": 0.0, "rect": [430, 52, 2, 2]},
+            {"i": 3, "type": "group", "cls": "cdk-visually-hidden", "scrollable": True, "scroll_pct": 0.0, "rect": [400, 60, 200, 200]},
+            {"i": 4, "type": "group", "cls": "infinite-scroller", "scrollable": True, "scroll_pct": 25.0, "rect": [12, 460, 408, 500]},
+            {"i": 5, "type": "button", "name": "Close sidebar", "expand": 1, "rect": [366, 66, 54, 54]},
+        ]
+        p4 = read_page(sidebar_items)
+        self.assertTrue(p4.sidebar_open)
+        self.assertEqual((p4.sidebar_scroller, p4.sidebar_scroll_pct), (4, 25.0))
+
+        only_hidden = [sidebar_items[0], sidebar_items[2], sidebar_items[5]]
+        self.assertIsNone(read_page(only_hidden).sidebar_scroller)
+
+    def test_review_fixes_page_boundaries_scroller_rank_and_account_button(self):
+        zero_area_and_upsell_text = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [100, 100, 400, 300]},
+            {"i": 1, "type": "text", "name": "要删除对话吗？", "rect": [120, 120, 200, 30]},
+            {"i": 2, "type": "text", "name": "HiddenWidth", "rect": [150, 160, 0, 20]},
+            {"i": 3, "type": "text", "name": "HiddenHeight", "rect": [150, 160, 20, 0]},
+            {"i": 4, "type": "text", "name": "Upgrade details", "cls": "upsell-desc", "rect": [120, 180, 360, 100]},
+            {"i": 5, "type": "button", "name": "Not now", "rect": [200, 210, 80, 36]},
+        ]
+        p = read_page(zero_area_and_upsell_text)
+        self.assertIsNone(p.upsell)
+        self.assertEqual(p.dialog, "要删除对话吗？ / Upgrade details / Not now")
+
+        intro_before_upsell = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [500, 200, 400, 300]},
+            {"i": 1, "type": "text", "name": "Connected Apps", "rect": [520, 220, 200, 30]},
+            {"i": 2, "type": "button", "name": "Skip", "rect": [600, 420, 80, 36]},
+            {"i": 3, "type": "group", "cls": "mat-mdc-dialog-container upsell-sheet", "rect": [100, 100, 300, 200]},
+            {"i": 4, "type": "button", "name": "Not now", "rect": [150, 240, 80, 36]},
+        ]
+        p2 = read_page(intro_before_upsell)
+        self.assertEqual((p2.upsell, p2.decline), (4, 2))
+
+        welcome_then_delete = [
+            {"i": 0, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [100, 100, 300, 200]},
+            {"i": 1, "type": "text", "name": "Welcome to Gemini", "rect": [120, 120, 200, 30]},
+            {"i": 2, "type": "group", "cls": "mat-mdc-dialog-container", "rect": [500, 200, 400, 300]},
+            {"i": 3, "type": "text", "name": "要删除对话吗？", "rect": [520, 220, 200, 30]},
+            {"i": 4, "type": "button", "name": "Close", "rect": [600, 420, 80, 36]},
+        ]
+        self.assertIsNone(read_page(welcome_then_delete).decline)
+
+        ranked_scrollers = [
+            {"i": 0, "type": "group", "name": "Side Navigation", "cls": "sidenav-open", "scrollable": True, "scroll_pct": 0.0, "rect": [0, 54, 432, 1000]},
+            {"i": 1, "type": "group", "cls": "infinite-scroller", "scrollable": True, "scroll_pct": float("nan"), "rect": [12, 460, 408, 500]},
+        ]
+        p3 = read_page(ranked_scrollers)
+        self.assertEqual((p3.sidebar_scroller, p3.sidebar_scroll_pct), (1, -1.0))
+
+        desktop_ultra = read_page([
+            {"i": 0, "type": "button", "name": "Google Account: Tester (tester@example.com) Ultra", "cls": "account-switcher-trigger ng-star-inserted"},
+        ])
+        self.assertEqual((desktop_ultra.plan, desktop_ultra.account_label), ("Ultra", "te***@example.com"))
+        top_member = read_page([
+            {"i": 0, "type": "button", "name": "Google Account: Tester (tester@example.com), Google membership", "cls": "account-switcher-trigger"},
+        ])
+        self.assertEqual(top_member.plan, "")
 
 
 class ProtocolTests(unittest.TestCase):
@@ -324,7 +524,8 @@ class TaskCase(unittest.TestCase):
 
     def setUp(self):
         self.store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")
-        patches = [mock.patch.object(gemini, "app_path", lambda: Path("x")), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready)]
+        patches = [mock.patch.object(Bridge, "call", side_effect=AssertionError("a test must not touch the real desktop")), mock.patch.object(gemini, "app_path", lambda: Path("x")),
+                   mock.patch.object(folders, "available", lambda: False), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -389,7 +590,7 @@ class EngineTests(TaskCase):
 
     def test_need_files_then_followup_stays_in_conversation(self):
         def answer(msg, cid):
-            if "round=1]" in msg:
+            if whose(msg)[1] == 1:
                 return f"{block('@@need' + chr(10) + 'a.py' + chr(10) + '@@end')}\n{done(msg)}"
             return f"{REPORT}\n{done(msg)}"
         page = FakeGemini(answer)
@@ -456,7 +657,7 @@ class EngineTests(TaskCase):
         with _short_waits(), mock.patch.object(gemini.Ui, "find_round", _once_before(gemini.Ui.find_round, hide)):
             _, out = self.run_task(page)
             self.assertEqual((out["state"], len(page.sent)), ("needs_human", 1))
-            self.assertIn(f"[GDOCK task={out['task_id']} round=1]", out["action_required"])
+            self.assertIn(out["task_id"], out["action_required"])
             page.conversations.update(hidden)
             page.current = next(iter(hidden))  # the person opens it
             self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
@@ -611,6 +812,9 @@ class EngineTests(TaskCase):
     def test_browser_windows_belong_to_a_profile(self):
         for aumid, profile, want in (("Chrome.gemini.gooe.com_/app.UserData.Profile3", "Profile 3", True), ("Chrome.gemini.gooe.com_/app.UserData.Profile3", "Profile 13", False),
                                      ("Chrome.gemini.google.com_/app", "Profile 3", False), ("Chrome.gemini.google.com_/app", "Default", True), ("Chrome.UserData.Profile2", "", True),
+                                     ("Chrome.gemini.goo6789abcdef.UserData.Profile2", "Profile 2", True), ("Chrome.gemini.goo6789abcdef.UserData.Profile2", "Profile 3", False),
+                                     ("Chrome.gemini.goo6789abcdef.UserData.Profile2", "Default", False), ("Chrome.gemini.google.com_/app/0123456789abcdef", "Default", True),
+                                     ("Chrome.docs.googl6789abcdef.UserData.Profile2", "Profile 2", False),
                                      ("", "Profile 3", False), ("Chrome.UserData.Profile3", "Profile 3", False), ("Chrome", "Default", False),
                                      ("Chrome.gemini.gooe.com_/app.UserData.Pofile12345", "Profile 12345", True), ("Chrome.gemini.gooe.com_/app.UserData.Profile3", "Profile 12345", False)):
             self.assertEqual(gemini.owns_profile(aumid, profile), want, (aumid, profile))
@@ -690,6 +894,721 @@ class EngineTests(TaskCase):
         self.assertEqual((out["state"], (root / "a.py").read_text()), ("done", "x = 1\n"))
         self.assertIn("x = 9", (Path(out["result_path"]).parent / "proposed/changes.txt").read_text("utf-8"))
 
+    def test_send_waits_for_full_draft_instead_of_failing_on_partial_draft(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        real_read = gemini.Ui.read
+        calls = [0]
+
+        def flaky_read(ui):
+            p = real_read(ui)
+            if p.draft and calls[0] < 2:
+                calls[0] += 1
+                p.draft = p.draft[:12]
+            return p
+        with mock.patch.object(gemini.Ui, "read", flaky_read):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], len(page.sent), calls[0]), ("done", 1, 2))
+
+    def test_send_breaks_immediately_when_dialog_appears_after_click(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.lose_clicks = 1
+        real_call = FakeBridge.call
+
+        def pop_after_send(self_b, cmd, timeout=30, **a):
+            out = real_call(self_b, cmd, timeout=timeout, **a)
+            if cmd == "invoke" and self_b.page.map.get(a.get("i")) == "send":
+                self_b.page.dialog = "Hand off tasks to Gemini"
+            return out
+
+        began = time.monotonic()
+        with mock.patch.object(FakeBridge, "call", pop_after_send), gemini.Driver("app", self.store, page.bridge).session() as ui, self.assertRaises(gemini.SendUncertain) as cm:
+            ui.send("[GDOCK task=t1 round=1] hello", "t1", 1)
+        self.assertLess(time.monotonic() - began, 3.0)
+        self.assertIn("Hand off tasks to Gemini", str(cm.exception))
+
+    def test_send_aborts_before_click_on_fill_dialog_and_reports_conv_id_dialog(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.on_fill = lambda p: setattr(p, "dialog", "Hand off tasks to Gemini")
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.AccountBlocked) as cm:
+                ui.send("[GDOCK task=t1 round=1] hello", "t1", 1)
+        self.assertIn("第一次用任务模式", str(cm.exception))
+        self.assertEqual((page.sent, page.draft), ([], ""))
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        real_read = gemini.Ui.read
+        sent_seen = [False]
+
+        def read_with_dialog_on_cid(ui):
+            pg = real_read(ui)
+            if sent_seen[0]:
+                pg.conv_id = ""
+                pg.dialog = "Verify it's you"
+            return pg
+
+        real_call = FakeBridge.call
+
+        def mark_sent(self_b, cmd, timeout=30, **a):
+            out = real_call(self_b, cmd, timeout=timeout, **a)
+            if cmd == "invoke" and self_b.page.map.get(a.get("i")) == "send":
+                sent_seen[0] = True
+            return out
+
+        with _short_waits(), mock.patch.object(FakeBridge, "call", mark_sent), mock.patch.object(gemini.Ui, "read", read_with_dialog_on_cid), \
+                gemini.Driver("app", self.store, page2.bridge).session() as ui, self.assertRaises(gemini.SendUncertain) as cm2:
+            ui.send("[GDOCK task=t1 round=1] hi\u200b\ufeff", "t1", 1)
+        self.assertIn("Verify it's you", str(cm2.exception))
+        self.assertEqual(gemini._squash("a b\u200b\ufeffc"), "abc")
+
+    def test_start_conversation_chat_blank_and_dialog_on_toggle(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.current = None
+        orig_items = FakeGemini.items
+
+        def no_task_or_new(self_p):
+            return [o for o in orig_items(self_p) if o.get("name") not in ("任务", "发起新对话")]
+
+        with mock.patch.object(FakeGemini, "items", no_task_or_new), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertEqual(ui.start_conversation("chat").conv_id, "")
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page2.current = None
+        real_call = FakeBridge.call
+
+        def pop_on_toggle(self_b, cmd, timeout=30, **a):
+            out = real_call(self_b, cmd, timeout=timeout, **a)
+            if cmd == "toggle":
+                self_b.page.mode = "chat"
+                self_b.page.dialog = "Hand off tasks to Gemini"
+            return out
+
+        began = time.monotonic()
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), mock.patch.object(FakeBridge, "call", pop_on_toggle), \
+                gemini.Driver("app", self.store, page2.bridge).session() as ui, self.assertRaises(gemini.AccountBlocked):
+            ui.start_conversation("task")
+        self.assertLess(time.monotonic() - began, 3.0)
+
+        page3 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page3.current = "0000000000000001"
+        page3.conversations[page3.current] = [["old", "ok", 0]]
+        page3.sidebar = True
+        orig_until = gemini.Ui.until
+        read_calls = [0]
+        orig_read = gemini.Ui.read
+
+        def count_read(ui):
+            read_calls[0] += 1
+            return orig_read(ui)
+
+        def timeout_task_wait(ui, test, timeout, step=0.15):
+            if timeout == 6:
+                page3.current = None
+                read_calls[0] = 0
+                return None
+            return orig_until(ui, test, timeout, step)
+
+        with mock.patch.object(gemini.Ui, "until", timeout_task_wait), mock.patch.object(gemini.Ui, "read", count_read), \
+                gemini.Driver("app", self.store, page3.bridge).session() as ui:
+            ui.start_conversation("task")
+        self.assertGreaterEqual(read_calls[0], 1)
+
+    def test_find_round_propagates_bridge_dead(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.conversations["0000000000000001"] = [["x", "y", 0]]
+        page.conversations["0000000000000002"] = [["x", "y", 0]]
+        calls = [0]
+
+        def dead_open(ui, cid, account=""):
+            calls[0] += 1
+            raise BridgeDead("bridge crashed")
+
+        with mock.patch.object(gemini.Ui, "open_conversation", dead_open), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(BridgeDead):
+                ui.find_round("missing", 1, "")
+        self.assertEqual(calls[0], 1)
+
+    def test_send_reports_expected_and_actual_length_on_truncation(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        real_read = gemini.Ui.read
+
+        def truncated(ui):
+            p = real_read(ui)
+            if p.draft:
+                p.draft = p.draft[:40]
+            return p
+        with _short_waits(), mock.patch.object(gemini.Ui, "read", truncated), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.WindowUnavailable) as cm:
+                ui.send("[GDOCK task=t1 round=1] " + "x" * 200, "t1", 1)
+        self.assertIn("预期 224", str(cm.exception))
+        self.assertIn("实际 40", str(cm.exception))
+        self.assertEqual(page.draft, "")
+
+    def test_open_sidebar_does_not_toggle_an_already_open_sidebar(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.sidebar = True
+        page.conversations["1" * 16] = [["old", "ok", 0]]
+        invokes = []
+        real_call = FakeBridge.call
+
+        def spy(self_b, cmd, timeout=30, **a):
+            if cmd in ("expand", "invoke") and self_b.page.map.get(a.get("i")) == "sidebar":
+                invokes.append(cmd)
+            return real_call(self_b, cmd, timeout=timeout, **a)
+        with _short_waits(), mock.patch.object(FakeBridge, "call", spy), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.NeedsHuman) as cm:
+                ui.open_conversation("2" * 16)
+        self.assertIn("当前可见 1 条", str(cm.exception))
+        self.assertEqual(invokes, [])
+
+    def test_ready_waits_for_fading_upsell_and_allows_generating_chat(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.offer = True
+        invokes = []
+        real_call = FakeBridge.call
+
+        def sticky_upsell(self_b, cmd, timeout=30, **a):
+            if cmd == "invoke" and self_b.page.map.get(a.get("i")) == "not-now":
+                invokes.append(1)
+                if len(invokes) == 1:
+                    return {}
+            return real_call(self_b, cmd, timeout=timeout, **a)
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), mock.patch.object(FakeBridge, "call", sticky_upsell), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            orig = gemini.Ui.read
+            def fade(u):
+                p = orig(u)
+                if invokes:
+                    p.upsell = None
+                return p
+            with mock.patch.object(gemini.Ui, "read", fade):
+                self.assertIsNotNone(ui.ready().editor)
+        self.assertEqual(len(invokes), 1)
+        gen_page = read_page([
+            {"i": 0, "type": "document", "value": "https://gemini.google.com/app/abcdef1234567890"},
+            {"i": 1, "type": "button", "name": "停止回答"},
+        ])
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), mock.patch.object(gemini.Ui, "read", lambda u: gen_page), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertTrue(ui.ready().generating)
+
+    def test_model_matching_exact_helium_disabled_thinking_and_select_fallback(self):
+        self.assertTrue(gemini.TOP_LEVEL.search("Carbon (High)"))
+        self.assertTrue(gemini.TOP_LEVEL.search("Neon（高）"))
+        self.assertTrue(gemini.TOP_LEVEL.search("Carbon Max"))
+        self.assertFalse(gemini.TOP_LEVEL.search("High Speed"))
+        self.assertTrue(gemini.is_model("4 氦", "Helium"))
+        self.assertTrue(gemini.is_model("4 Helium", "氦"))
+        self.assertFalse(gemini._matches_exact("Neon High", "Neon", strip_level=False))
+        self.assertTrue(gemini._matches_exact("Neon High", "Neon", strip_level=True))
+        self.assertFalse(gemini._matches_exact("Neon Lite", "Neon", strip_level=True))
+
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.model, page.models, page.thinking = "Hydrogen", {"Hydrogen": True, "Neon": True, "Neon High": True, "Helium": True}, "低"
+        select_used = []
+        real_call = FakeBridge.call
+        real_items = FakeGemini.items
+
+        def items_with_disabled_top(self_p):
+            out = real_items(self_p)
+            if self_p.levels_open:
+                for o in out:
+                    if o.get("type") == "radio" and o.get("name", "").startswith("高 "):
+                        o["disabled"] = True
+            return out
+
+        def need_select_for_radio(self_b, cmd, timeout=30, **a):
+            act = self_b.page.map.get(a.get("i"))
+            if cmd == "invoke" and isinstance(act, tuple) and act[0] in ("model", "level"):
+                raise gemini.BridgeError("invoke: InvalidOperationException: pattern not supported by element")
+            if cmd == "select":
+                select_used.append(act)
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with mock.patch.object(FakeGemini, "items", items_with_disabled_top), mock.patch.object(FakeBridge, "call", need_select_for_radio), \
+                gemini.Driver("app", self.store, page.bridge).session() as ui:
+            chosen, locked = ui.use_model(["Neon"])
+        self.assertEqual((chosen, locked, page.thinking), ("Neon 中", [], "中"))
+        self.assertIn(("model", "Neon"), select_used)
+        self.assertIn(("level", "中"), select_used)
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page2.model, page2.models = "Hydrogen", {"Hydrogen": True, "Helium": True}
+        with gemini.Driver("app", self.store, page2.bridge).session() as ui:
+            self.assertEqual(ui.use_model(["Helium"]), ("Helium", []))
+
+    def test_find_round_prioritizes_selected_and_skips_broken_chats(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        for i in range(15):
+            cid = f"{i + 1:016x}"
+            page.conversations[cid] = [["other", "ok", 0]]
+        target = f"{1:016x}"
+        page.conversations[target] = [["[GDOCK task=sel round=1] hi", "ok", 0]]
+        real_read = gemini.Ui.read
+        real_open = gemini.Ui.open_conversation
+        opened = []
+
+        def mark_selected(ui):
+            p = real_read(ui)
+            if target in p.conversations:
+                p.selected_conversations.add(target)
+            return p
+
+        def open_with_one_failure(ui, cid, account=""):
+            opened.append(cid)
+            if cid == f"{15:016x}":
+                raise gemini.WindowUnavailable("broken")
+            return real_open(ui, cid, account)
+
+        with mock.patch.object(gemini.Ui, "read", mark_selected), mock.patch.object(gemini.Ui, "open_conversation", open_with_one_failure), \
+                gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertEqual(ui.find_round("sel", 1, ""), target)
+        self.assertEqual(opened[0], target)
+
+        page.conversations[target] = [["other", "ok", 0]]
+        with mock.patch.object(gemini.Ui, "open_conversation", open_with_one_failure), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNone(ui.find_round("missing", 1, ""))
+
+    def test_wait_handles_upsell_and_reports_draft_still_in_box(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=10)
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="app", worker=lambda t: None)
+        self.store.take_lease(out["task_id"], "w")
+        cid = "00000000000000bb"
+        page.current = cid
+        page.conversations[cid] = []
+        page.draft = f"[GDOCK task={out['task_id']} round=1] hi"
+        self.store.update(out["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        worker = engine.Worker(self.store, out["task_id"], gemini.Driver("app", self.store, page.bridge), pace=0.01)
+        worker.owner = "w"
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), _short_waits(), self.assertRaises(gemini.WindowUnavailable) as cm:
+            worker._wait(self.store.get(out["task_id"]))
+        self.assertIn("仍在输入框里", str(cm.exception))
+
+    def test_wait_dismisses_upsell_and_handles_missing_turn_detail(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=5)
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="app", worker=lambda t: None)
+        self.store.take_lease(out["task_id"], "w")
+        cid = "00000000000000aa"
+        page.current = cid
+        page.conversations[cid] = [[f"[GDOCK task={out['task_id']} round=1] hi", "ok", 5]]
+        self.store.update(out["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        page.offer = True
+        worker = engine.Worker(self.store, out["task_id"], gemini.Driver("app", self.store, page.bridge), pace=0.01)
+        worker.owner = "w"
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY):
+            worker._wait(self.store.get(out["task_id"]))
+        self.assertFalse(page.offer)
+        page.conversations[cid] = [[f"[GDOCK task={out['task_id']} round=1] hi", "ok", 0]]
+        (Path(self.store.get(out["task_id"])["task_dir"]) / "round-2.prompt.md").write_text("[GDOCK task=x round=2] hi", "utf-8")
+        self.store.update(out["task_id"], "w", round=2)
+        with _short_waits(), self.assertRaises(gemini.WindowUnavailable) as cm:
+            worker._wait(self.store.get(out["task_id"]))
+        self.assertIn("可见轮次：[1]", str(cm.exception))
+
+    def test_wait_raises_user_busy_when_upsell_cannot_be_dismissed(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=10)
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="app", worker=lambda t: None)
+        self.store.take_lease(out["task_id"], "w")
+        cid = "00000000000000cc"
+        page.current = cid
+        page.conversations[cid] = []
+        page.offer = True
+        page.foreground, page.idle_ms = True, 0
+        self.store.update(out["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        worker = engine.Worker(self.store, out["task_id"], gemini.Driver("app", self.store, page.bridge), pace=0.01)
+        worker.owner = "w"
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), self.assertRaises(gemini.UserBusy):
+            worker._wait(self.store.get(out["task_id"]))
+
+    def test_send_interrupted_runs_ready_before_drop_draft_and_handles_in_use(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        order = []
+        real_call = FakeBridge.call
+
+        def pop_offer_and_block_draft(self_b, cmd, timeout=30, **a):
+            if cmd == "set_value" and a.get("text") == "" and self_b.page.offer:
+                order.append("drop_draft_blocked")
+                raise gemini.BridgeError("set_value blocked by modal")
+            out = real_call(self_b, cmd, timeout=timeout, **a)
+            if cmd == "set_value" and a.get("text"):
+                self_b.page.offer = True
+            if cmd == "set_value" and a.get("text") == "" and not self_b.page.offer:
+                order.append("drop_draft_ok")
+            return out
+
+        def spy_ready(ui):
+            order.append("ready")
+            return REAL_READY(ui)
+
+        with mock.patch.object(gemini.Ui, "ready", spy_ready), mock.patch.object(FakeBridge, "call", pop_offer_and_block_draft), \
+                gemini.Driver("app", self.store, page.bridge).session() as ui, self.assertRaises(gemini.WindowUnavailable) as cm:
+            ui.send("[GDOCK task=t1 round=1] hello", "t1", 1)
+        self.assertIn("已清理提示", str(cm.exception))
+        self.assertEqual(order, ["ready", "drop_draft_ok"])
+        self.assertEqual((page.offer, page.draft, page.sent), (False, "", []))
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page2.on_fill = lambda p: (setattr(p, "offer", True), setattr(p, "foreground", True), setattr(p, "idle_ms", 0))
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page2.bridge).session() as ui, \
+                self.assertRaises(gemini.UserBusy) as cm2:
+            ui.send("[GDOCK task=t2 round=1] hello", "t2", 1)
+        self.assertNotIn("已清理提示", str(cm2.exception))
+        self.assertTrue(page2.offer)
+
+    def test_open_sidebar_no_expand_invokes_once_and_scrolls_sidebar(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        invokes = []
+        real_call = FakeBridge.call
+
+        def no_expand_bridge(self_b, cmd, timeout=30, **a):
+            if cmd == "expand" and self_b.page.map.get(a.get("i")) == "sidebar":
+                raise gemini.BridgeError("expand: InvalidOperationException: pattern not supported by element")
+            if cmd == "invoke" and self_b.page.map.get(a.get("i")) == "sidebar":
+                invokes.append(1)
+                return {}
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with _short_waits(), mock.patch.object(FakeBridge, "call", no_expand_bridge), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNone(ui._open_sidebar(ui.read(), lambda p: bool(p.conversations)))
+        self.assertEqual(len(invokes), 1)
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page2.sidebar = True
+        target = "a" * 16
+        scrolls = []
+        orig_items = FakeGemini.items
+        state = {"pos": 30.0}
+
+        def items_with_scroller(self_p):
+            out = orig_items(self_p)
+            out.append({"i": len(out), "type": "group", "name": "Side Navigation", "cls": "sidenav-open", "rect": [0, 50, 400, 800]})
+            sc_i = len(out)
+            self_p.map[sc_i] = "scroller"
+            out.append({"i": sc_i, "type": "group", "cls": "infinite-scroller", "scrollable": True, "scroll_pct": state["pos"], "rect": [10, 100, 380, 600]})
+            if state["pos"] >= 60.0:
+                lk_i = len(out)
+                self_p.map[lk_i] = ("open", target)
+                out.append({"i": lk_i, "type": "link", "name": "target", "value": f"https://gemini.google.com/app/{target}", "rect": [20, 200, 300, 40]})
+            return out
+
+        def scroll_bridge(self_b, cmd, timeout=30, **a):
+            if cmd == "scroll":
+                d = a["direction"]
+                scrolls.append(d)
+                state["pos"] = 0.0 if d == "top" else min(100.0, state["pos"] + 40.0)
+                return {"percent": state["pos"], "scrollable": True}
+            if cmd == "invoke" and self_b.page.map.get(a.get("i")) == ("open", target):
+                self_b.page.conversations[target] = [["hi", "ok", 0]]
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with _short_waits(), mock.patch.object(FakeGemini, "items", items_with_scroller), mock.patch.object(FakeBridge, "call", scroll_bridge), \
+                gemini.Driver("app", self.store, page2.bridge).session() as ui:
+            got = ui.open_conversation(target)
+        self.assertEqual(got.conv_id, target)
+        self.assertEqual(scrolls, ["top", "down", "down"])
+
+        scrolls.clear()
+        state["pos"] = 0.0
+        page2.current = None
+        page2.conversations.clear()
+        dead_calls = [0]
+
+        def dead_scroll_bridge(self_b, cmd, timeout=30, **a):
+            if cmd == "scroll":
+                dead_calls[0] += 1
+                raise BridgeDead("dead during scroll")
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with _short_waits(), mock.patch.object(FakeGemini, "items", items_with_scroller), mock.patch.object(FakeBridge, "call", dead_scroll_bridge), \
+                gemini.Driver("app", self.store, page2.bridge).session() as ui, self.assertRaises(BridgeDead):
+            ui.open_conversation(target)
+        self.assertEqual(dead_calls[0], 1)
+
+    def test_web_reopen_preserves_conv_id_and_recovers_missing_sidebar_conv(self):
+        spawned = []
+        cid = "00000000000000ff"
+
+        def fake_windows(self_d):
+            return [] if len(spawned) == seen_before[0] else [{"hwnd": 7 + len(spawned), "title": "Gemini", "class": "Chrome_WidgetWin_1", "w": 1000, "aumid": "Chrome.gemini.gooe.com_/app.UserData.Profile3"}]
+
+        seen_before = [0]
+        with mock.patch.object(gemini, "browser_path", lambda: Path("chrome.exe")), \
+                mock.patch.object(gemini, "spawn_detached", lambda args, **kw: spawned.append(args)), \
+                mock.patch.object(gemini.Driver, "_windows", fake_windows), \
+                mock.patch.object(gemini.time, "sleep", lambda s: None):
+            d = gemini.Driver("web:Profile 3", self.store, FakeGemini(lambda m, c: "ok").bridge)
+            seen_before[0] = 0
+            d._open_window(cid)
+            seen_before[0] = 1
+            d._open_window("not-a-conv-id")
+        self.assertIn(f"--app=https://gemini.google.com/app/{cid}", spawned[0])
+        self.assertIn("--profile-directory=Profile 3", spawned[0])
+        self.assertIn(f"--app={gemini.HOME_URL}", spawned[1])
+
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        reopened = []
+        driver = gemini.Driver("web:Profile 3", self.store, page.bridge)
+        with mock.patch.object(driver, "_find_window", lambda: 7), mock.patch.object(driver, "_reopen_conversation", lambda ui, c, a="": (reopened.append(c), setattr(page, "current", c), page.conversations.setdefault(c, [["hi", "ok", 0]]), ui.read())[3]):
+            with _short_waits(), driver.session(conv_id=cid) as ui:
+                self.assertEqual(ui.open_conversation(cid).conv_id, cid)
+                reopened.clear()
+                page.current = None
+                page.conversations["1" * 16] = [["other", "ok", 0]]
+                page.conversations["2" * 16] = [["other", "ok", 0]]
+                self.assertIsNone(ui.find_round("missing", 1, ""))
+        self.assertEqual(reopened, [])
+
+        page_fail = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        driver_fail = gemini.Driver("web:Profile 3", self.store, page_fail.bridge)
+        self.store.kv_set("hwnd:web:Profile 3", "7")
+
+        def launch_99(c):
+            self.store.claim_window("web:Profile 3", 99)
+            driver_fail.opened = True
+            return 99
+
+        with _short_waits(), mock.patch.object(driver_fail, "_find_window", lambda: int(self.store.kv_get("hwnd:web:Profile 3") or 0)), \
+                mock.patch.object(driver_fail, "_launch_fresh", launch_99), \
+                mock.patch.object(driver_fail, "_park", lambda h: None), \
+                mock.patch.object(driver_fail, "_unpark", lambda: None), \
+                driver_fail.session() as ui:
+            with self.assertRaises(gemini.NeedsHuman):
+                driver_fail._reopen_conversation(ui, cid)
+            self.assertEqual((ui.hwnd, page_fail.closed, self.store.kv_get("hwnd:web:Profile 3")), (7, 1, "7"))
+            orig_read = ui.read
+            with mock.patch.object(ui, "read", lambda: gemini.Page(url="about:blank")):
+                with self.assertRaises(gemini.WindowUnavailable):
+                    driver_fail._reopen_conversation(ui, cid)
+            self.assertEqual((ui.hwnd, page_fail.closed, self.store.kv_get("hwnd:web:Profile 3")), (7, 2, "7"))
+            ui.read = orig_read
+
+        out_w = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="web:Profile 3", worker=lambda t: None)
+        self.store.take_lease(out_w["task_id"], "w")
+        self.store.update(out_w["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        seen_conv_ids = []
+        d_w = gemini.Driver("web:Profile 3", self.store, page_fail.bridge)
+        orig_session = d_w.session
+
+        @contextlib.contextmanager
+        def spy_session(lock_timeout=600.0, conv_id=""):
+            seen_conv_ids.append(conv_id)
+            with orig_session(lock_timeout=lock_timeout, conv_id=conv_id) as ui:
+                yield ui
+
+        page_fail.current = cid
+        page_fail.conversations[cid] = [[f"[GDOCK task={out_w['task_id']} round=1] hi", "ok", 5]]
+        with mock.patch.object(d_w, "_find_window", lambda: 7), mock.patch.object(d_w, "session", spy_session):
+            worker = engine.Worker(self.store, out_w["task_id"], d_w, pace=0.01)
+            worker.owner = "w"
+            worker._wait(self.store.get(out_w["task_id"]))
+        self.assertEqual(seen_conv_ids, [cid])
+
+    def test_wait_single_ready_and_nav_away_cap(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=10)
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="app", worker=lambda t: None)
+        self.store.take_lease(out["task_id"], "w")
+        cid = "00000000000000dd"
+        page.current = cid
+        page.conversations[cid] = []
+        page.offer = True
+        page.foreground, page.idle_ms = True, 0
+        self.store.update(out["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        worker = engine.Worker(self.store, out["task_id"], gemini.Driver("app", self.store, page.bridge), pace=0.01)
+        worker.owner = "w"
+        ready_calls = [0]
+
+        def count_ready(ui):
+            ready_calls[0] += 1
+            return REAL_READY(ui)
+
+        with mock.patch.object(gemini.Ui, "ready", count_ready), self.assertRaises(gemini.UserBusy):
+            worker._wait(self.store.get(out["task_id"]))
+        self.assertEqual(ready_calls[0], 1)
+
+        page.foreground = False
+        ready_calls[0] = 0
+        with mock.patch.object(gemini.Ui, "ready", lambda ui: (ready_calls.__setitem__(0, ready_calls[0] + 1), ui.read())[1]), \
+                self.assertRaises(gemini.WindowUnavailable):
+            worker._wait(self.store.get(out["task_id"]))
+        self.assertEqual(ready_calls[0], 1)
+
+        page.offer = False
+        real_read = gemini.Ui.read
+        reads = [0]
+
+        def flip_away(ui):
+            p = real_read(ui)
+            reads[0] += 1
+            if reads[0] % 2 == 0:
+                p.conv_id = "other"
+            return p
+
+        with mock.patch.object(gemini.Ui, "until", lambda ui, test, t, step=0.15: None), mock.patch.object(gemini.Ui, "read", flip_away):
+            for _ in range(4):
+                worker._wait(self.store.get(out["task_id"]))
+            with self.assertRaises(gemini.WindowUnavailable) as cm:
+                worker._wait(self.store.get(out["task_id"]))
+        self.assertIn("持续离开对话", str(cm.exception))
+
+    def test_use_model_checks_thinking_level_for_bare_model_name(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.model, page.models, page.thinking = "Carbon", {"Hydrogen": True, "Neon": True, "Carbon": True}, "低"
+        real_items = FakeGemini.items
+        orig_read = gemini.Ui.read
+
+        def bare_picker_items(self_p):
+            out = real_items(self_p)
+            for o in out:
+                if o.get("type") == "button" and o.get("name", "").startswith("打开模式选择器"):
+                    o["name"] = f"打开模式选择器，当前模式为“{self_p.model}”"
+            return out
+
+        with mock.patch.object(FakeGemini, "items", bare_picker_items), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            chosen, locked = ui.use_model(["Carbon"])
+        self.assertEqual((chosen, locked, page.thinking), ("Carbon", [], "高"))
+
+        page2 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page2.model, page2.models, page2.thinking = "Carbon", {"Hydrogen": True, "Neon": True, "Carbon": True}, "高"
+        picker_opens = []
+        real_call = FakeBridge.call
+
+        def spy_picker(self_b, cmd, timeout=30, **a):
+            if cmd in ("expand", "invoke") and self_b.page.map.get(a.get("i")) == "picker":
+                picker_opens.append(cmd)
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with mock.patch.object(FakeBridge, "call", spy_picker), gemini.Driver("app", self.store, page2.bridge).session() as ui:
+            self.assertEqual(ui.use_model(["Carbon"]), ("Carbon 高", []))
+        self.assertEqual(picker_opens, [])
+
+        page3 = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page3.model, page3.models, page3.thinking = "Carbon", {"Hydrogen": True, "Neon": True, "Carbon": True}, None
+        with mock.patch.object(gemini.Ui, "read", orig_read), gemini.Driver("app", self.store, page3.bridge).session() as ui:
+            self.assertEqual(ui.use_model(["Carbon"]), ("Carbon", []))
+        self.assertFalse(page3.picker)
+
+    def test_reopen_cooldown_non_gemini_close_user_busy_and_scroll_lazy_load(self):
+        cid = "00000000000000ff"
+        launches = [0]
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        driver = gemini.Driver("web:Profile 3", self.store, page.bridge)
+        self.store.kv_set("hwnd:web:Profile 3", "7")
+
+        def launch_new(c):
+            launches[0] += 1
+            self.store.claim_window("web:Profile 3", 99)
+            driver.opened = True
+            return 99
+
+        def only_old_gemini_window(self_d):
+            return [{"hwnd": 7, "title": "Gemini", "class": "Chrome_WidgetWin_1", "w": 1000, "aumid": "Chrome.gemini.gooe.com_/app.UserData.Profile3"}]
+
+        with _short_waits(), mock.patch.object(driver, "_windows", only_old_gemini_window.__get__(driver, gemini.Driver)), \
+                mock.patch.object(driver, "_launch_fresh", launch_new), \
+                mock.patch.object(driver, "_park", lambda h: None), \
+                mock.patch.object(driver, "_unpark", lambda: None), \
+                driver.session() as ui:
+            with self.assertRaises(gemini.NeedsHuman):
+                ui.open_conversation(cid)
+            with self.assertRaises(gemini.NeedsHuman):
+                ui.open_conversation(cid)
+        self.assertEqual((launches[0], page.closed, self.store.kv_get("hwnd:web:Profile 3")), (1, 1, "7"))
+
+        busy_page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        busy_page.draft = "unsent user draft"
+        driver_busy = gemini.Driver("web:Profile 3", self.store, busy_page.bridge)
+        self.store.kv_set("hwnd:web:Profile 3", "7")
+
+        def launch_88(c):
+            self.store.claim_window("web:Profile 3", 88)
+            driver_busy.opened = True
+            return 88
+
+        with _short_waits(), mock.patch.object(driver_busy, "_find_window", lambda: 7), \
+                mock.patch.object(driver_busy, "_launch_fresh", launch_88), \
+                mock.patch.object(driver_busy, "_park", lambda h: None), \
+                mock.patch.object(driver_busy, "_unpark", lambda: None), \
+                driver_busy.session() as ui:
+            with self.assertRaises(gemini.UserBusy):
+                driver_busy._reopen_conversation(ui, cid)
+            self.assertEqual((ui.hwnd, busy_page.closed, self.store.kv_get("hwnd:web:Profile 3")), (88, 0, "88"))
+
+        scroll_page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        scroll_page.sidebar = True
+        target = "b" * 16
+        step = [0]
+        orig_items = FakeGemini.items
+        real_call = FakeBridge.call
+
+        def lazy_items(self_p):
+            out = orig_items(self_p)
+            out.append({"i": len(out), "type": "group", "name": "Side Navigation", "cls": "sidenav-open", "rect": [0, 50, 400, 800]})
+            sc_i = len(out)
+            self_p.map[sc_i] = "scroller"
+            pct = 0.0 if step[0] == 0 else 55.0 if step[0] == 1 else 80.0
+            out.append({"i": sc_i, "type": "group", "cls": "infinite-scroller", "scrollable": True, "scroll_pct": pct, "rect": [10, 100, 380, 600]})
+            if step[0] >= 1:
+                lk1 = len(out)
+                self_p.map[lk1] = ("open", "c" * 16)
+                out.append({"i": lk1, "type": "link", "name": "batch2", "value": f"https://gemini.google.com/app/{'c' * 16}", "rect": [20, 200, 300, 40]})
+            if step[0] >= 2:
+                lk2 = len(out)
+                self_p.map[lk2] = ("open", target)
+                out.append({"i": lk2, "type": "link", "name": "target", "value": f"https://gemini.google.com/app/{target}", "rect": [20, 260, 300, 40]})
+            return out
+
+        def lazy_scroll(self_b, cmd, timeout=30, **a):
+            if cmd == "scroll":
+                step[0] += 1
+                if step[0] == 2:
+                    self_b.page.conversations[target] = [["hi", "ok", 0]]
+                return {"percent": 100.0, "scrollable": True}
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with _short_waits(), mock.patch.object(FakeGemini, "items", lazy_items), mock.patch.object(FakeBridge, "call", lazy_scroll), \
+                gemini.Driver("app", self.store, scroll_page.bridge).session() as ui:
+            got = ui.open_conversation(target)
+        self.assertEqual((got.conv_id, step[0]), (target, 2))
+
+    def test_send_non_interrupted_draft_error_close_thinking_and_wait_single_ready_repop(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        real_call = FakeBridge.call
+
+        def fail_clear(self_b, cmd, timeout=30, **a):
+            if cmd == "set_value" and a.get("text") == "":
+                raise gemini.BridgeError("blocked draft clear")
+            return real_call(self_b, cmd, timeout=timeout, **a)
+
+        with mock.patch.object(FakeBridge, "call", fail_clear), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(AccountChanged):
+                ui.send("[GDOCK task=t1 round=1] hi", "t1", 1, committing=lambda: (_ for _ in ()).throw(AccountChanged("switched")))
+
+        collapsed = []
+        sub_page = gemini.Page(model_button=5, thinking_options=[(6, "高", True, True)])
+        sub_page2 = gemini.Page(model_button=5)
+        reads = [sub_page, sub_page2]
+        with mock.patch.object(gemini.Ui, "read", lambda ui: reads.pop(0) if len(reads) > 1 else reads[0]), \
+                mock.patch.object(gemini.Ui, "_press", lambda ui, i, *w: collapsed.append((i, w))), \
+                mock.patch.object(gemini.Ui, "until", lambda ui, test, t, step=0.15: sub_page2), \
+                gemini.Driver("app", self.store, page.bridge).session() as ui:
+            ui._close_model_menu()
+        self.assertEqual(collapsed, [(5, ("collapse", "invoke"))])
+
+        out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="app", worker=lambda t: None)
+        self.store.take_lease(out["task_id"], "w")
+        cid = "00000000000000ee"
+        self.store.update(out["task_id"], "w", conv_id=cid, phase="wait", state="running", deadline=time.time() + 60)
+        w = engine.Worker(self.store, out["task_id"], gemini.Driver("app", self.store, page.bridge), pace=0.01)
+        w.owner = "w"
+        ready_calls = [0]
+        p_upsell = gemini.Page(conv_id=cid, upsell=1)
+        p_clear = gemini.Page(conv_id=cid)
+        seq = [p_upsell, p_upsell]
+        with mock.patch.object(gemini.Ui, "read", lambda ui: seq.pop(0) if len(seq) > 1 else seq[0]), \
+                mock.patch.object(gemini.Ui, "until", lambda ui, test, t, step=0.15: p_upsell), \
+                mock.patch.object(gemini.Ui, "ready", lambda ui: (ready_calls.__setitem__(0, ready_calls[0] + 1), p_clear)[1]), \
+                mock.patch.object(gemini.Ui, "in_use", lambda ui: False), \
+                self.assertRaises(gemini.WindowUnavailable):
+            w._wait(self.store.get(out["task_id"]))
+        self.assertEqual(ready_calls[0], 1)
+
 
 class AccountTests(TaskCase):
     """Tasks that leave the account open."""
@@ -709,6 +1628,7 @@ class AccountTests(TaskCase):
             accounts.remember(self.store, self.ALL[name], ready=True, problem="", plan=plan, task_mode=True, account=_account(name), enrolled=_account(name), scanned=1.0)
             self.store.kv_set(f"hwnd:{self.ALL[name]}", "7")
         self.store.kv_set("account-scanned", "1")
+        accounts.set_prefs(self.store, together=True)  # most of these tests are about how tasks spread
 
     def choices(self, mode="task"):
         return list(accounts.view(self.store).choices(mode))
@@ -732,13 +1652,15 @@ class AccountTests(TaskCase):
         self.plans(app="Ultra", default="Ultra", p1="Pro", p3="Pro")
         accounts.remember(self.store, "web:Default", **_signed_in("app"))
         accounts.remember(self.store, "web:Profile 1", task_mode=False)
-        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
-        self.assertEqual(self.choices("chat"), ["app", "web:Profile 1", "web:Profile 3"])
+        self.assertEqual(self.choices(), ["web:Default", "web:Profile 3"])  # a window of our own, not the person's app
+        self.assertEqual(self.choices("chat"), ["web:Default", "web:Profile 1", "web:Profile 3"])
         accounts.switch(self.store, "web:Profile 3", False)
-        accounts.remember(self.store, "app", ready=False, problem="没登录")
-        self.assertEqual(self.choices(), ["web:Default"])
+        accounts.remember(self.store, "web:Default", ready=False, problem="没登录")
+        self.assertEqual(self.choices(), ["app"])
         with mock.patch.object(accounts, "RETRY_AFTER", -1):
-            self.assertIn("app", self.choices())
+            self.assertIn("web:Default", self.choices())
+        accounts.remember(self.store, "app", ready=False, problem="没登录")
+        accounts.remember(self.store, "web:Default", ready=True, problem="")
         states = {a["surface"]: a["state"] for a in accounts.listing(self.store)}
         self.assertEqual((states["app"], states["web:Default"], states["web:Profile 3"]), ("没登录", "可用", "已停用"))
 
@@ -806,6 +1728,7 @@ class AccountTests(TaskCase):
         self.assertEqual((self.claim(task), self.claim(named)), ("web:Default", "app"))
 
     def test_before_a_scan_notes_from_check_do_not_count(self):
+        accounts.set_prefs(self.store, together=True)
         for name in ("app", "default"):
             accounts.remember(self.store, self.ALL[name], ready=True, account=_account("app"))
         self.assertEqual([self.claim(self.add(surface="web:Default")) for _ in range(2)], ["web:Default"] * 2)
@@ -820,6 +1743,7 @@ class AccountTests(TaskCase):
                 off.on_fill = lambda p: accounts.switch(self.store, "web:Default", False)
             else:
                 off.draft = "还没发出的话"
+                accounts.give_way(self.store, "app")  # so the task stays and waits for the draft to go
 
                 def later():
                     accounts.switch(self.store, "web:Default", False)
@@ -872,10 +1796,7 @@ class AccountTests(TaskCase):
 
     def run_auto(self, pages, **kw):
         """`pages`: the fake page behind every account."""
-        def worker(task):
-            driver = gemini.Driver(task["surface"], self.store)
-            driver._factory = lambda: _BridgeBySurface(driver, pages)
-            threading.Thread(target=engine.Worker(self.store, task["task_id"], driver, pace=0.01).run, daemon=True).start()
+        worker = self.starter(pages)
         out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, files=["a.py"], worker=worker, **kw)
         return api.wait(self.store, out["task_id"], 40), worker
 
@@ -890,7 +1811,7 @@ class AccountTests(TaskCase):
             self.add(surface="app")
         self.assertIn("免费", str(cm.exception))
         with mock.patch.object(accounts, "ALLOW_FREE", True):
-            self.assertEqual(self.choices(), ["app", "web:Default", "web:Profile 1"])
+            self.assertEqual(self.choices(), ["web:Default", "web:Profile 1", "app"])
 
     def test_best_model_is_chosen_before_sending(self):
         self.plans(app="Pro")
@@ -996,16 +1917,442 @@ class AccountTests(TaskCase):
     def test_another_person_signed_in_since_the_scan(self):
         self.plans(app="Pro", default="Ultra")
         accounts.remember(self.store, "web:Default", **_signed_in("before"))
-        mine, other = self.page("app"), self.page("default")
+        mine, other = self.page("app"), self.page("stranger")
         with _short_waits():
             out, _ = self.run_auto({"app": mine, "web:Default": other})
         self.assertEqual((out["state"], out["surface"], other.sent), ("done", "app", []))
         self.assertEqual((self.choices(), accounts.view(self.store).unscanned()), (["app"], ["web:Default", "web:Profile 1", "web:Profile 3"]))
 
+    def test_a_scanned_account_may_sign_in_somewhere_else(self):
+        """Seen on a real computer: the person changed the account of the desktop app, and it was never used again."""
+        self.plans(app="Free", default="Free", p1="Pro")
+        accounts.remember(self.store, "app", locked=["Carbon"])
+        accounts.remember(self.store, "app", account=_account("default"), plan="Ultra")
+        view = accounts.view(self.store)
+        self.assertEqual((view.why_not("app", "task"), view.rows["app"]["locked"], view.unscanned()), ("", [], ["web:Profile 3"]))
+        self.assertEqual(view.rows["web:Default"]["plan"], "Ultra")  # the plan goes with the account, whichever window showed it last
+        self.assertEqual(self.choices(), ["web:Default", "web:Profile 1"])
+        accounts.switch(self.store, "web:Default", False)
+        self.assertIn("已停用", accounts.view(self.store).why_not("app", "task"))
+        accounts.switch(self.store, "web:Default", True)
+        accounts.remember(self.store, "app", account=_account("stranger"))
+        self.assertIn("重新扫描", accounts.view(self.store).why_not("app", "task"))
+
+    def test_an_account_that_moved_in_gets_the_task(self):
+        self.plans(app="Ultra", p1="Plus")
+        self.store.kv_set(f"account-id:{_account('late')}", "1")
+        page = self.page("late")
+        with mock.patch.object(gemini.Ui, "describe", lambda ui: {"account": ui.read().account, "label": "", "plan": "Pro", "model": "", "task_mode": True, "conversation": ""}):
+            out, _ = self.run_auto({"app": page, "web:Profile 1": self.page("p1")})
+        self.assertEqual((out["state"], out["surface"], len(page.sent)), ("done", "app", 1))
+
+    def test_the_chosen_account_comes_first(self):
+        self.plans(app="Ultra", default="Pro", p1="Pro", p3="Ultra")
+        self.assertEqual(self.settings(default="web:Profile 1")["next"], "web:Profile 1")
+        self.assertEqual([self.claim(self.add()) for _ in range(3)], ["web:Profile 1", "web:Profile 1", "web:Profile 3"])  # `claim` allows two each
+        self.assertEqual(accounts.next_up(self.store), "app")  # the others are busy
+        accounts.switch(self.store, "web:Profile 1", False)
+        self.assertNotIn("web:Profile 1", self.choices())
+        self.assertIn("已停用", api.settings(self.store)["note"])
+        self.assertNotIn("note", self.settings(default="web:Profile 1"))  # choosing it switches it on again
+        self.assertEqual(self.settings(default="auto")["default"], "auto")
+
+    def test_only_the_chosen_account(self):
+        self.plans(app="Ultra", default="Pro", p1="Pro")
+        with self.assertRaises(BadRequest):
+            self.settings(rotate="only")  # which one?
+        self.settings(default="web:Profile 1", rotate="only")
+        self.assertEqual(self.choices(), ["web:Profile 1"])
+        tasks = [self.add() for _ in range(3)]
+        self.assertEqual([self.claim(t) for t in tasks[:2]], ["web:Profile 1"] * 2)
+        self.assertIn("已有 2 个任务", self.claim(tasks[2]))
+        accounts.remember(self.store, "web:Profile 1", ready=False, problem="没登录")
+        with self.assertRaises(GdockError) as cm:
+            self.add()
+        self.assertIn("web:Profile 1 没登录", str(cm.exception))
+        self.assertIn("app 设置成只用默认账号", str(cm.exception))
+        self.settings(default="auto")
+        self.assertEqual(accounts.view(self.store).prefs["rotate"], "first")
+
+    def test_the_persons_own_account_is_never_used(self):
+        """The person works in the desktop app with one account and wants tasks on another one only."""
+        self.plans(app="Ultra", p1="Ultra")
+        self.settings(default="app", rotate="only")
+        page, other = self.page("someone"), self.page("p1")  # they have just switched the app over to their own account
+        with _short_waits():
+            out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, worker=self.starter({"app": page, "web:Profile 1": other}))
+            end = time.time() + 10
+            while "没有能接这个任务的账号" not in self.store.get(out["task_id"])["message"] and time.time() < end:
+                time.sleep(0.05)
+        self.assertIn("没有能接这个任务的账号", self.store.get(out["task_id"])["message"])
+        self.assertEqual((page.sent, other.sent, self.choices()), ([], [], []))
+        api.cancel(self.store, out["task_id"])
+        accounts.remember(self.store, "web:Profile 1", **_signed_in("app"))  # the chosen account shows up in the browser
+        self.assertEqual(self.choices(), ["web:Profile 1"])
+
+    def starter(self, pages):
+        def worker(task):
+            driver = gemini.Driver(task["surface"], self.store)
+            driver._factory = lambda: _BridgeBySurface(driver, pages)
+            threading.Thread(target=engine.Worker(self.store, task["task_id"], driver, pace=0.01).run, daemon=True).start()
+        return worker
+
+    def test_accounts_take_turns(self):
+        self.plans(app="Ultra", default="Pro", p1="Plus")
+        self.settings(rotate="turns", default="web:Default")
+        self.assertIn("轮流", api.settings(self.store)["note"])
+        order = []
+        for _ in range(6):
+            t = self.add()
+            order.append(self.claim(t))
+            self.store.update(t, state="done")
+        self.assertEqual(order[:3], order[3:])
+        self.assertEqual(sorted(order[:3]), ["app", "web:Default", "web:Profile 1"])
+
+    def test_one_account_at_a_time(self):
+        self.plans(app="Ultra", default="Pro")
+        accounts.set_prefs(self.store, together=False)
+        first, second, third = self.add(), self.add(), self.add()
+        self.assertEqual([self.claim(first), self.claim(second)], ["app", "app"])  # the same account may still take what its limit allows
+        self.assertIn("一次只用一个账号", self.claim(third))
+        named = self.add(surface="web:Default")
+        self.assertIn("一次只用一个账号", self.claim(named))
+        self.store.update(first, state="needs_human")  # waits for the person and sends nothing
+        self.store.update(second, state="done")
+        self.assertEqual(self.claim(third), "app")
+        self.store.update(third, state="done")
+        self.assertEqual(self.claim(named), "web:Default")
+        self.assertIn("一次只用一个账号", self.claim(self.add(surface="app")))
+
+    def test_web_or_desktop_app(self):
+        self.plans(app="Ultra", default="Ultra", p1="Pro")
+        accounts.remember(self.store, "web:Default", **_signed_in("app"))  # the same account in both places
+        for where, want in (("auto", ["web:Default", "web:Profile 1"]), ("app-first", ["app", "web:Profile 1"]), ("web", ["web:Default", "web:Profile 1"]), ("app", ["app"])):
+            self.settings(where=where)
+            self.assertEqual(sorted(self.choices()), want)
+        self.assertIn("登录的不是默认账号", self.settings(where="app", default="web:Profile 1")["note"])
+        self.assertEqual(self.settings(where="web", default="app")["next"], "web:Default")  # the account was chosen, not the window
+        accounts.remember(self.store, "app", **_signed_in("other"), plan="Plus")
+        self.assertEqual(self.settings(where="app-first", default="auto")["next"], "app")
+
+    def test_accounts_are_found_by_name(self):
+        self.plans(app="Pro", default="Pro", p1="Pro")
+        accounts.remember(self.store, "app", **_signed_in("default"))
+        people = {"Default": ("Work", "default@x.com"), "Profile 1": ("Home", "p1@x.com"), "Profile 3": ("Anna", "anna001@x.com")}
+        with mock.patch.object(gemini, "profile_people", lambda: people):
+            for word, want in (("default", "web:Default"), ("home", "web:Profile 1"), ("P1@x.com", "web:Profile 1"), ("anna", "web:Profile 3"), ("Profile 3", "web:Profile 3"), ("app", "app")):
+                self.assertEqual(accounts.find(self.store, word), want)
+            for word in ("x.com", "nobody", " "):
+                with self.assertRaises(BadRequest):
+                    accounts.find(self.store, word)
+            self.assertEqual(accounts.people(self.store)["app"]["mail"], "default@x.com")
+            self.assertNotIn("x.com", json.dumps(api.settings(self.store, default="anna")))  # a host agent sees no address
+
+    def test_the_chosen_model_is_the_default_for_tasks(self):
+        self.plans(app="Pro")
+        self.settings(model="Helium, Neon")
+        task = lambda **kw: self.store.get(self.add(**kw))["options"].get("models")  # noqa: E731
+        self.assertEqual((task(), task(model="Carbon")), (["Helium", "Neon"], ["Carbon"]))
+        accounts.remember(self.store, "app", locked=["Carbon", "Neon"])
+        self.assertEqual(self.choices(), ["app"])
+        self.assertEqual(self.settings(model="auto")["model"], "Carbon,Neon")
+        self.assertEqual(self.choices(), [])
+
+    def test_free_accounts_can_be_allowed(self):
+        self.plans(app="Free")
+        self.assertEqual(self.choices(), [])
+        self.settings(free=True)
+        self.assertEqual(self.choices(), ["app"])
+        self.assertEqual(self.claim(self.add(surface="app")), "app")
+
+    def settings(self, **kw):
+        with mock.patch.object(gemini, "profile_people", dict):
+            return api.settings(self.store, **kw)
+
+    def test_the_menu(self):
+        self.plans(app="Ultra", default="Pro", p1="Pro")
+        accounts.remember(self.store, "web:Profile 1", ready=False, problem="新界面", needs_extension=True)
+        screens, copied = [], []
+
+        def press(*keys):
+            keys = iter(keys)
+            with mock.patch.object(gemini, "profile_people", lambda: {"Profile 1": ("Home", "p1@x.com")}):
+                menu.Menu(self.store, key=lambda: next(keys), write=screens.append, size=lambda: os.terminal_size((70, 24))).run()
+            return accounts.view(self.store).prefs
+        D, U, L, R, OK, ESC = menu.DOWN, menu.UP, menu.LEFT, menu.RIGHT, menu.ENTER, menu.BACK
+        self.assertEqual(press(OK, D, OK, ESC)["default"], "app")
+        with mock.patch.object(menu, "copy", copied.append), mock.patch.object(menu, "open_browser", copied.append):
+            self.assertEqual(press("1", OK, "4", OK, OK, "4", menu.QUIT)["default"], "web:Profile 1")
+        self.assertEqual(copied, ["chrome://extensions", "web:Profile 1", str(gemini.EXTENSION)])
+        self.assertIn("p1@x.com", "".join(screens))
+        self.assertIn("可以用。下一件活：", screens[-2])
+        screens.clear()
+        self.assertEqual(press("2", R, D, L, D, D, OK, D, R, ESC),
+                         {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "models": ["Carbon"], "free": True})
+        plain = menu._STYLE.sub("", screens[-2])
+        for shown in ("只用网页  只用桌面应用  网页优先  [应用优先]", "[只用这个账号]  用不了才换  轮流", "一次一个  [几个一起]", "先Carbon后Neon  [只用Carbon]  只用Neon  只用Helium", "不用  [也用]"):
+            self.assertIn(shown, plain)
+        self.assertEqual(menu.fields(self.store)[0].line(30), "[应用优先]  ←→ 还有 3 个可选")
+        self.assertIn("现在用不了：", plain)  # only an account that needs the extension
+        press("7", OK, D, OK, ESC, U, D, ESC)
+        self.assertEqual(len(accounts.view(self.store).off), 1)
+        for screen in screens:
+            for line in screen.replace("\x1b[H\x1b[J", "").split("\r\n"):
+                self.assertLessEqual(menu.width(line), 70, line)
+        self.assertEqual([screens[0], screens[-1]], ["\x1b[?1049h\x1b[?25l", "\x1b[?25h\x1b[?1049l"])
+
+    def test_a_slow_page_does_not_turn_a_paid_account_into_a_free_one(self):
+        """Seen on 28 December 2026: just after unlocking, the plan was still missing behind the name of an Ultra account."""
+        self.plans(app="Ultra")
+        page = self.page("app")
+        real = gemini.Driver
+        with mock.patch.object(gemini, "Driver", lambda surface, store: real(surface, store, page.bridge)), _short_waits():
+            for tail, upgrade, want in (("", False, "Ultra"), ("", True, "Free"), ("", False, "Free"), (" Pro", True, "Pro")):
+                page.plan, page.upgrade = tail, upgrade
+                accounts.inspect(self.store, "app", enroll=True)
+                self.assertEqual(accounts.view(self.store).rows["app"]["plan"], want)
+
+    def test_an_offer_that_covers_the_page_is_turned_down(self):
+        self.plans(app="Pro")
+        page = self.page("app")
+        page.model, page.models = "Hydrogen", {"Hydrogen": True, "Neon": True, "Carbon": "covering"}
+        out, _ = self.run_auto({"app": page})
+        self.assertEqual((out["state"], page.model, page.offer, accounts.view(self.store).rows["app"]["locked"]), ("done", "Neon", False, ["Carbon"]))
+
+    def test_a_page_that_hangs_is_replaced(self):
+        """Seen on 28 December 2026: the message was on the page, and for six minutes nothing came back, not even an address."""
+        self.plans(app="Pro", default="Ultra")
+        reopened = lambda driver, conv_id="": (self.store.kv_set("hwnd:web:Default", "7"), 7)[1]  # noqa: E731
+        with mock.patch.object(gemini.Driver, "_open_window", reopened), _short_waits():
+            page, other = self.page("default"), self.page("app")
+            page.stuck = 1
+            out, _ = self.run_auto({"web:Default": page, "app": other})
+            self.assertEqual((out["state"], out["surface"], page.closed, len(page.sent), len(other.sent)), ("done", "web:Default", 1, 1, 0))
+            page.stuck = 99
+            out, _ = self.run_auto({"web:Default": page, "app": other})
+            self.assertEqual((out["state"], out["error"], len(other.sent)), ("failed", "no_answer", 0))  # not passed around
+            self.assertEqual(self.choices(), ["app"])  # the account is left in peace for a while
+            other.stuck = 99  # the desktop app cannot be closed
+            out, _ = self.run_auto({"web:Default": page, "app": other})
+            self.assertEqual((out["state"], out["error"], self.choices()), ("failed", "no_answer", []))
+
+    def test_an_answer_that_is_lost_on_its_way(self):
+        """Seen on 28 December 2026: "Thinking…" for six minutes, and the server knew nothing of the conversation."""
+        self.plans(default="Ultra")
+        reopened = lambda driver, conv_id="": (self.store.kv_set("hwnd:web:Default", "7"), 7)[1]  # noqa: E731
+        for lost, sent in ((True, 2), (False, 1)):  # not there: sent again; there: the page was only stuck
+            page = self.page("default")
+            page.lost, page.busy_polls = lost, 10**6
+
+            def reload(driver, conv_id=""):
+                page.busy_polls = 1
+                for turn in page.conversations.get(page.current, []):
+                    turn[2] = 0
+                return reopened(driver)
+            with mock.patch.object(gemini.Driver, "_open_window", reload), mock.patch.object(engine, "STALL", 0.05), _short_waits():
+                out, _ = self.run_auto({"web:Default": page})
+            self.assertEqual((out["state"], out["round"], len(page.sent), page.closed), ("done", 1, sent, 1))
+        page = self.page("default")  # the conversation is opened, but nothing of it shows up: that proves nothing
+
+        def empty(driver, conv_id=""):
+            shown, page.conversations[page.current] = page.conversations[page.current], []
+            threading.Timer(1.0, lambda: (shown[-1].__setitem__(2, 0), page.conversations.__setitem__(page.current, shown))).start()
+            return reopened(driver)
+        page.busy_polls = 10**6
+        with mock.patch.object(gemini.Driver, "_open_window", empty), mock.patch.object(engine, "STALL", 0.05), _short_waits():
+            out, _ = self.run_auto({"web:Default": page})
+        self.assertEqual((out["state"], len(page.sent)), ("done", 1))
+        page = self.page("default")
+        page.lost, page.busy_polls = True, 10**6
+        with mock.patch.object(gemini.Driver, "_open_window", reopened), mock.patch.object(engine, "STALL", 0.05), _short_waits():
+            out, _ = self.run_auto({"web:Default": page})
+        self.assertEqual((out["state"], out["error"], len(page.sent)), ("failed", "no_answer", 2))
+
+    def test_an_answer_that_is_only_an_error(self):
+        self.plans(app="Pro", default="Ultra")
+        answers = ["I seem to be encountering an error. Can I try something else for you?"]
+        page = self.page("default")
+        page.answer = lambda m, c: answers.pop() if answers else f"{REPORT}\n{done(m)}"
+        with _short_waits():
+            out, _ = self.run_auto({"web:Default": page, "app": None})
+        self.assertEqual((out["state"], out["surface"], out["round"], len(page.sent)), ("done", "web:Default", 2, 2))
+        page, other = self.page("default"), self.page("app")
+        page.answer = lambda m, c: "我好像遇到了一个错误。"
+        with _short_waits():
+            out, _ = self.run_auto({"web:Default": page, "app": other})
+        self.assertEqual((out["state"], out["error"], len(page.sent), len(other.sent)), ("failed", "no_answer", 2, 0))
+        self.assertIn("休息一小时", out["result"])
+
+    def test_the_new_input_box_can_be_cleared(self):
+        page = NewGemini(lambda m, c: "", account="app@x.com")
+        with gemini.Driver("app", self.store, page.bridge).session() as ui:
+            ui._fill(ui.read(), "[GDOCK task=t round=1]\nhello")
+            self.assertIn("hello", ui.read().draft)
+            ui.drop_draft(ui.read(), "t", 1)
+            self.assertEqual(ui.read().draft, "")
+
+    def test_a_window_the_person_uses_is_left_to_them(self):
+        self.plans(app="Ultra", p1="Pro")
+        mine, other = self.page("app"), self.page("p1")
+        mine.foreground, mine.idle_ms = True, 0
+        out, _ = self.run_auto({"app": mine, "web:Profile 1": other})
+        self.assertEqual((out["state"], out["surface"], mine.sent, len(other.sent)), ("done", "web:Profile 1", [], 1))
+        self.assertIn("正在使用", out["skipped_accounts"]["app"])
+        self.assertEqual(self.choices(), ["web:Profile 1"])
+        self.assertIn("你正在用", {a["surface"]: a["state"] for a in accounts.listing(self.store)}["app"])
+        accounts.give_way(self.store, "web:Profile 1")
+        self.assertEqual(sorted(self.choices()), ["app", "web:Profile 1"])  # both in use: better to wait than to refuse
+        with mock.patch.object(accounts, "YIELD_FOR", -1):
+            accounts.give_way(self.store, "app")
+        self.assertEqual(self.choices(), ["app"])
+
+    def test_windows_that_are_of_no_use_are_closed(self):
+        page = self.page("default")
+        driver = gemini.Driver("web:Default", self.store, page.bridge)
+        for mine, used, draft, only_mine, closed in ((True, False, "", True, 1), (False, False, "", True, 0), (False, False, "", False, 1), (True, True, "", True, 0),
+                                                     (True, False, "hi", True, 0), (True, False, "[GDOCK task=a round=1] x", True, 1)):
+            self.store.kv_set("hwnd:web:Default", "7")
+            driver._mine = {7} if mine else set()
+            page.foreground, page.idle_ms, page.draft, page.closed = used, 0, draft, 0
+            driver.dismiss(only_mine)
+            self.assertEqual((page.closed, self.store.kv_get("hwnd:web:Default")), (closed, "" if closed else "7"), (mine, used, draft, only_mine))
+
+    def test_a_whole_task_on_the_new_layout(self):
+        """Files, blank lines, a second round, model, thinking level and mode, although every result shows up one action late."""
+        def answer(msg, cid):
+            if "but these acceptance checks fail" in msg:
+                return f"Fixed.\n{block(chr(10).join(['@@edit: a.py', '<<<<<<< SEARCH', 'x = 3', '=======', 'x = 2', '>>>>>>> REPLACE', '@@end']))}\n{REPORT}\n{done(msg)}"
+            return f"Here it is.\n{block(chr(10).join(['@@file: a.py', 'x = 3', '', '', 'def f():', '    return 1', '@@end']))}\n{REPORT}\n{done(msg)}"
+        self.store.kv_set("hwnd:web:Default", "7")
+        page = NewGemini(answer, account="default@x.com")
+        page.model = "Neon"
+        page.conversations["0000000000000001"], page.current = [["我自己的问题", "回答", 0]], "0000000000000001"
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY):
+            root, out = self.run_task(page, surface="web:Default", checks=[PASS])
+        self.assertEqual((out["state"], page.model, page.level, page.mode, page.menu), ("done", "Carbon", "High", "task", False), out)
+        self.assertEqual((root / "a.py").read_text(), "x = 2\n\n\ndef f():\n    return 1\n")
+        self.assertEqual([c for c, _ in page.sent], ["0000000000000002"] * 2)
+
+    def test_on_the_new_layout_the_message_is_a_sentence_and_a_file(self):
+        self.plans(app="Ultra")
+        page = NewGemini(lambda m, c: f"{block(chr(10).join(['@@edit: a.py', '<<<<<<< SEARCH', 'x = 1', '=======', f'x = {whose(m)[1] + 1}', '>>>>>>> REPLACE', '@@end']))}\n{REPORT}\n{done(m)}"
+                         if whose(m)[1] == 2 else f"{REPORT}\n{done(m)}", account="app@x.com")
+        page.takes_files = True
+        page.files = {"说明-1228-000000-abcdef-1.md": "left behind by a task that crashed"}
+        out, _ = self.run_auto({"app": page}, checks=[f'"{sys.executable}" -c "import a; assert a.x == 3"'])
+        self.assertEqual((out["state"], out["round"]), ("done", 2))
+        for n, ((_, typed), files) in enumerate(zip(page.sent, page.sent_files), 1):
+            name = f"说明-{out['task_id']}-{n}.md"
+            self.assertEqual((list(files), len(typed) < 100, whose(typed)), ([name], True, (out["task_id"], n)))
+        self.assertIn("x = 1", page.sent_files[0][f"说明-{out['task_id']}-1.md"])
+        self.assertIn("AssertionError", page.sent_files[1][f"说明-{out['task_id']}-2.md"])
+
+    def test_a_stock_refusal_is_answered(self):
+        """Seen on 28 December 2026 for a function that adds up prices, with and without the task's name in front."""
+        self.plans(app="Pro")
+        no = "请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。"
+        for refusals, want in ((1, ("done", None, 2)), (99, ("failed", "refused", 3))):
+            left, page = [no] * refusals, self.page("app")
+            page.answer = lambda m, c: left.pop() if left else f"{REPORT}\n{done(m)}"
+            with _short_waits():
+                out, _ = self.run_auto({"app": page})
+            self.assertEqual((out["state"], out.get("error"), out["round"]), want)
+            self.assertEqual(len({cid for cid, _ in page.sent}), 1)
+            self.assertIn("改代码的活", page.sent[1][1])
+        self.assertIn("换个说法", out["result"])
+        self.assertEqual(self.choices(), ["app"])  # that says nothing about the account
+
+    def test_a_failed_click_names_the_control_but_nothing_private(self):
+        page = self.page("app")
+        with self.assertRaises(gemini.BridgeError) as cm, gemini.Driver("app", self.store, page.bridge).session() as ui:
+            ui.read()
+            failed = gemini.BridgeError("invoke: pattern not supported")
+            failed.index = next(o["i"] for o in ui.items if o["name"] == "发起新对话")
+            raise failed
+        self.assertNotIn("发起新对话", str(cm.exception))  # a link, as the conversations are
+        ui.items = [{"i": 1, "type": "button", "name": "Send message"}, {"i": 2, "type": "button", "name": "Google Account: A (a@example.com)"},
+                    {"i": 3, "type": "button", "name": "More options for my diary"}, {"i": 4, "type": "link", "name": "my diary"}]
+        self.assertEqual([ui.control(i) for i in (1, 2, 3, 4, 5, None)], ["Send message", "", "", "", "", ""])
+
+    def test_the_conversation_is_named_after_the_task(self):
+        self.plans(app="Ultra")
+        for can_rename, given, name in ((True, "修复登录：超时", "修复登录 超时"), (True, "", "把 x 改成 2"), (False, "改不了名", None)):
+            page = NewGemini(lambda m, c: f"{REPORT}\n{done(m)}", account="app@x.com")
+            page.can_rename = can_rename
+            page.titles = {f"{1:016x}": "Gemini 自己起的名字"}
+            with _short_waits():
+                out, worker = self.run_auto({"app": page}, title=given)
+                self.assertEqual((out["state"], page.titles[page.current], page.naming, page.actions), ("done", name or "Gemini 自己起的名字", None, False))
+                title = out["title"]
+                self.assertTrue(page.sent[0][1].startswith(f"{title}（任务 {out['task_id']}-1）："), page.sent[0][1][:80])
+                page.titles[page.current] = "我改的名字"  # from now on it is the person's
+                api.followup(self.store, out["task_id"], "再看一遍", worker=worker)
+                self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+            self.assertEqual(page.titles[page.current], "我改的名字")
+            self.assertTrue(page.sent[1][1].startswith(f"{title}（任务 {out['task_id']}-2）："))
+        page.naming = "half typ"  # a run was killed while the dialog was open
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            self.assertIsNotNone(ui.ready().editor)
+        self.assertEqual((page.naming, page.titles[page.current]), (None, "我改的名字"))
+
+    def test_a_file_of_the_person_is_left_alone(self):
+        page = NewGemini(lambda m, c: "", account="app@x.com")
+        page.takes_files, page.files = True, {"thesis.pdf": ""}
+        with gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.UserBusy):
+                ui.start_conversation("chat")
+        self.assertEqual(list(page.files), ["thesis.pdf"])
+        self.store.kv_set("hwnd:web:Default", "7")
+        with mock.patch.object(gemini, "owns_profile", lambda *a: True):
+            gemini.Driver("web:Default", self.store, page.bridge).dismiss(only_mine=False)
+        self.assertEqual(page.closed, 0)
+
+    def test_the_new_layout_without_the_extension(self):
+        self.store.kv_set("hwnd:web:Default", "7")
+        page = NewGemini(lambda m, c: "", helper=False, account="default@x.com")
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), _short_waits(), gemini.Driver("web:Default", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.UnsupportedLayout) as cm:
+                ui.ready()
+            self.assertIn("chrome://extensions", str(cm.exception))
+            page.helper = True
+            page = ui.ready()
+            self.assertEqual((page.plan, page.unsupported), ("Paid", False))
+
+    def test_lines_must_survive_the_new_input_box(self):
+        text = "[GDOCK task=t round=1]\n\ndef f():\n    return 1"
+        for draft, relay, same in ((text, 1, True), (text.replace("\n\n", "\n"), 1, True), (text.replace("\n", ""), 1, False), (text.replace("\n", ""), None, True)):
+            self.assertEqual(gemini._same_text(gemini.Page(draft=draft, relay=relay), text), same)
+
+    def test_a_locked_computer_costs_neither_the_task_nor_the_account(self):
+        """Seen on a real computer: pages opened behind the lock screen stay empty, and good accounts were given up."""
+        self.plans(app="Ultra", p1="Pro")
+        page = self.page("app")
+        page.locked = 30
+        before = accounts.view(self.store).rows["app"]
+        real = gemini.Driver
+        with mock.patch.object(gemini, "Driver", lambda surface, store: real(surface, store, page.bridge)):
+            self.assertTrue(accounts.inspect(self.store, "app", enroll=True)["busy"])
+        self.assertEqual(accounts.view(self.store).rows["app"], before)
+        out, _ = self.run_auto({"app": page, "web:Profile 1": None})
+        self.assertEqual((out["state"], out["surface"], len(page.sent), page.locked), ("done", "app", 1, 0))
+        self.assertIn("锁屏", "".join(text for _, text in self.store.events(out["task_id"], 50)))
+        self.assertNotIn("skipped_accounts", out)
+
+    def test_a_hung_window_is_replaced(self):
+        page = self.page("default")
+        page.hung = True
+        self.store.kv_set("hwnd:web:Default", "7")
+        with mock.patch.object(gemini.time, "sleep", lambda s: None), mock.patch.object(gemini.time, "monotonic", iter(range(0, 10**6, 2)).__next__):
+            self.assertIsNone(gemini.Driver("web:Default", self.store, page.bridge)._live_window())
+            self.assertEqual((page.closed, self.store.kv_get("hwnd:web:Default")), (1, ""))
+            with self.assertRaises(gemini.WindowUnavailable):
+                gemini.Driver("app", self.store, page.bridge)._live_window()
+        self.assertEqual(page.closed, 1)
+
     def test_the_only_account_changed_hands(self):
         self.plans(default="Ultra")
         accounts.remember(self.store, "web:Default", **_signed_in("before"))
-        page = self.page("default")
+        page = self.page("stranger")
         with _short_waits(), mock.patch.object(engine, "HUMAN_WAIT", 0.2):
             out, _ = self.run_auto({"web:Default": page})
         self.assertEqual((out["state"], out["error"], page.sent), ("failed", "no_account", []))
@@ -1045,15 +2392,25 @@ class AccountTests(TaskCase):
         """Seen on a real account: the first Task message brought up a consent dialog instead of being sent."""
         self.plans(app="Pro", default="Ultra")
         page = self.page("default")
-        page.lose_clicks, page.on_fill = 1, lambda p: setattr(p, "dialog", "Hand off tasks to Gemini")
-        with _short_waits():
+        page.lose_clicks = 1
+        real_call = FakeBridge.call
+        popped = [False]
+
+        def pop_after_send(self_b, cmd, timeout=30, **a):
+            out = real_call(self_b, cmd, timeout=timeout, **a)
+            if not popped[0] and cmd == "invoke" and self_b.page.map.get(a.get("i")) == "send" and self_b.page is page:
+                popped[0] = True
+                page.dialog = "Hand off tasks to Gemini"
+            return out
+
+        with _short_waits(), mock.patch.object(FakeBridge, "call", pop_after_send):
             out, _ = self.run_auto({"web:Default": page, "app": None})
             self.assertEqual((out["state"], out["surface"], page.sent), ("needs_human", "web:Default", []))
             self.assertEqual(self.choices(), ["app"])
             page.dialog = ""
             out = _until_final(self.store, out["task_id"])
         self.assertEqual((out["state"], len(page.sent)), ("done", 1))
-        self.assertEqual(self.choices(), ["app", "web:Default"])
+        self.assertEqual(self.choices(), ["web:Default", "app"])
 
     def test_a_named_account_waits_and_is_reported_too(self):
         self.plans(app="Ultra", p3="Pro")
@@ -1063,7 +2420,7 @@ class AccountTests(TaskCase):
         self.assertEqual((out["state"], out["surface"], self.choices()), ("needs_human", "app", ["web:Profile 3"]))
         page.dialog = ""
         self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
-        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
+        self.assertEqual(self.choices(), ["web:Profile 3", "app"])
 
     def test_a_short_window_failure_does_not_condemn_the_account(self):
         self.plans(app="Ultra", p3="Pro")
@@ -1073,7 +2430,7 @@ class AccountTests(TaskCase):
             page.current = None
             api.followup(self.store, out["task_id"], "再来", worker=worker)
             self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
-        self.assertEqual(self.choices(), ["app", "web:Profile 3"])
+        self.assertEqual(self.choices(), ["web:Profile 3", "app"])
 
     def test_lease_lost_right_after_the_claim(self):
         """The computer slept between taking the slot and pointing the driver at it."""
@@ -1143,6 +2500,66 @@ class AccountTests(TaskCase):
                 driver.opened = opened
                 driver.close_window(ui)
             self.assertEqual((page.closed, self.store.kv_get("hwnd:web:Default")), (int(closed), "" if closed else "7"))
+
+    def test_per_task_model_routes_and_keeps_account_healthy_for_default_models(self):
+        self.plans(app="Ultra", p3="Pro")
+        accounts.remember(self.store, "web:Profile 3", locked=["Carbon"])
+        ultra, pro = self.page("app"), self.page("p3")
+        ultra.model, ultra.models = "Hydrogen", {"Hydrogen": True, "Neon": True, "Carbon": True}
+        pro.model, pro.models = "Hydrogen", {"Hydrogen": True, "Neon": True, "Carbon": "upsell"}
+        out, worker = self.run_auto({"app": ultra, "web:Profile 3": pro}, model="Carbon")
+        self.assertEqual((out["state"], out["surface"], ultra.model, pro.sent), ("done", "app", "Carbon", []))
+        self.assertIn("web:Profile 3", self.choices())
+
+        ultra.model = "Hydrogen"
+        api.followup(self.store, out["task_id"], "再改一下", worker=worker)
+        self.assertEqual((_until_final(self.store, out["task_id"])["state"], ultra.model), ("done", "Carbon"))
+
+        named_pro = self.page("p3")
+        named_pro.model, named_pro.models = "Hydrogen", {"Hydrogen": True, "Neon": True, "Carbon": "upsell"}
+        out2 = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="web:Profile 3", model="Carbon", worker=lambda t: None)
+        self.store.take_lease(out2["task_id"], "w")
+        w = engine.Worker(self.store, out2["task_id"], gemini.Driver("web:Profile 3", self.store, named_pro.bridge), pace=0.01)
+        w.owner = "w"
+        self.store.update(out2["task_id"], "w", state="running", deadline=time.time() + 60)
+        with self.assertRaises(gemini.NoModel):
+            w._send(self.store.get(out2["task_id"]))
+        self.assertEqual(named_pro.sent, [])
+        accounts.trouble(self.store, "web:Profile 3", gemini.NoModel("no carbon", ["Carbon"]))
+        self.assertIn("web:Profile 3", self.choices())
+        self.assertNotIn("web:Profile 3", accounts.view(self.store).choices("task", models=["Carbon"]))
+
+    def test_per_task_model_helium_works_on_new_chat(self):
+        self.plans(p3="Pro")
+        pro = self.page("p3")
+        pro.model, pro.models = "Hydrogen", {"Hydrogen": True, "Neon": True, "Helium": True}
+        out, _ = self.run_auto({"web:Profile 3": pro}, model="Helium")
+        self.assertEqual((out["state"], pro.model), ("done", "Helium"))
+
+    def test_locked_model_matching_ignores_case_alias_and_empty_default_models(self):
+        self.plans(p3="Pro")
+        accounts.remember(self.store, "web:Profile 3", locked=["Carbon"], model="Gemini Neon")
+        v = accounts.view(self.store)
+        self.assertTrue(v.why_not("web:Profile 3", "task", models=["carbon"]))
+        self.assertTrue(v.why_not("web:Profile 3", "task", models=["碳"]))
+        with mock.patch.object(gemini, "MODELS", []):
+            accounts.trouble(self.store, "web:Profile 3", gemini.NoModel("no carbon", ["carbon"]))
+        row = accounts.view(self.store).rows["web:Profile 3"]
+        self.assertEqual((row["ready"], row["locked"]), (True, ["Carbon"]))
+        root = self.project()
+        t1 = api.dispatch(self.store, dir=str(root), brief=BRIEF, surface="web:Profile 3", model="Carbon, Neon", worker=lambda t: None)
+        t2 = api.dispatch(self.store, dir=str(root), brief=BRIEF, surface="web:Profile 3", model="carbon,neon,碳", worker=lambda t: None)
+        self.assertEqual(t1["task_id"], t2["task_id"])
+        with mock.patch.object(gemini, "MODELS", []):
+            out = api.dispatch(self.store, dir=str(self.project()), brief=BRIEF, surface="web:Profile 3", worker=lambda t: None)
+            self.store.take_lease(out["task_id"], "w")
+            pro = self.page("p3")
+            pro.model = "Hydrogen"
+            w = engine.Worker(self.store, out["task_id"], gemini.Driver("web:Profile 3", self.store, pro.bridge), pace=0.01)
+            w.owner = "w"
+            self.store.update(out["task_id"], "w", state="running", deadline=time.time() + 60)
+            w._send(self.store.get(out["task_id"]))
+        self.assertEqual(accounts.view(self.store).rows["web:Profile 3"]["model"], "Gemini Neon")
 
 
 def _account(name):
@@ -1223,6 +2640,133 @@ class BridgeTests(unittest.TestCase):
         bridge.close()
 
 
+class FolderTests(TaskCase):
+    """The desktop app with a connected folder: Gemini edits the project itself, and one sentence is all that is typed."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.project()
+        (self.root / "b.txt").write_text("mine", newline="\n")
+        self.mounted, self.after_send = [self.root], [self.root]
+        for name, value in (("available", lambda: True), ("covering", lambda project: next((m for m in self.mounted if m == Path(project) or m in Path(project).parents), None)),
+                            ("attached", lambda conv_id: self.after_send)):
+            p = mock.patch.object(folders, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def gemini(self, *work):
+        """Every message gets the next piece of `work`, called with the task's folder and the round."""
+        steps = list(work)
+
+        def answer(message, conversation):
+            task_id, n = whose(message)
+            steps.pop(0)(self.root / ".gemini-task" / task_id, n)
+            return "好了"
+        page = FakeGemini(answer)
+        page.folders = [self.root.name, "Other"]
+        return page
+
+    def edit(self, value, report="状态：完成\n改了 x"):
+        def work(folder, n):
+            (self.root / "a.py").write_text(f"x = {value}\n", newline="\n")
+            (folder / f"report-{n}.md").write_text(report, "utf-8")
+        return work
+
+    def test_one_sentence_then_the_files_speak(self):
+        page = self.gemini(self.edit(3), self.edit(2))
+        _, out = self.run_task(page, root=self.root, checks=[PASS], allow=["a.py"])
+        self.assertEqual((out["state"], out["round"], page.mode, page.chosen), ("done", 2, "task", self.root.name))
+        for _, message in page.sent:
+            self.assertLess(len(message), 200)
+            self.assertNotRegex(message, r"GDOCK|@@|subagent|\n")
+        folder = Path(self.store.get(out["task_id"])["task_dir"])
+        brief, again = (folder / "brief.md").read_text("utf-8"), (folder / "round-2.md").read_text("utf-8")
+        self.assertIn("- a.py", brief)
+        self.assertIn("report-1.md", brief)
+        self.assertIn("AssertionError", again)
+        self.assertIn("改了 x", out["result"])
+        self.assertIn("-x = 1\n+x = 2", (folder / "changes.patch").read_text("utf-8"))
+        self.assertFalse(engine.before(out["task_id"]).exists())
+        api.revert(self.store, out["task_id"])
+        self.assertEqual((self.root / "a.py").read_text(), "x = 1\n")
+
+    def test_what_the_person_changes_meanwhile_is_theirs(self):
+        def work(folder, n):
+            self.edit(2)(folder, n)
+            (self.root / "b.txt").write_text("edited by me")
+            (self.root / "new.txt").write_text("also me")
+        _, out = self.run_task(self.gemini(work), root=self.root, allow=["a.py"])
+        self.assertIn("- b.txt\n- new.txt", out["result"])
+        self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py"])
+        self.assertEqual((self.root / "b.txt").read_text(), "edited by me")
+
+    def test_stopping_early_and_a_follow_up(self):
+        page = self.gemini(lambda folder, n: None, self.edit(2, "**状态：部分完成**\n还差一点"), self.edit(5))
+        _, out = self.run_task(page, root=self.root)
+        self.assertEqual((out["state"], out["round"]), ("partial", 2))
+        api.followup(self.store, out["task_id"], "把 x 改成 5", files=["a.py"], worker=self.start(page))
+        self.assertEqual(api.wait(self.store, out["task_id"], 40)["state"], "done")
+        file = page.sent[-1][1].split(".gemini-task/")[1].split("，")[0]
+        self.assertIn("把 x 改成 5", (self.root / ".gemini-task" / file).read_text("utf-8"))
+        self.assertEqual(len({cid for cid, _ in page.sent}), 1)
+
+    def test_the_folder_has_to_be_connected_by_the_person(self):
+        self.mounted = []
+        page = self.gemini(self.edit(2))
+        out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, surface="app", worker=self.start(page))
+        waiting = _until_human(self.store, out["task_id"])
+        self.assertIn(f"选 {self.root}", waiting["message"])
+        self.assertEqual(page.sent, [])
+        self.mounted = [self.root.parent]  # the folder above will do
+        page.folders = [self.root.parent.name]
+        self.assertEqual(api.wait(self.store, out["task_id"], 40)["state"], "needs_human")
+        self.assertEqual(_until_final(self.store, out["task_id"])["state"], "done")
+        self.assertIn(f"先看 {self.root.name}/.gemini-task/", page.sent[0][1])
+
+    def test_a_conversation_without_the_folder_is_reported(self):
+        self.after_send = []
+        _, out = self.run_task(self.gemini(lambda folder, n: None), root=self.root)
+        self.assertEqual((out["state"], out["error"]), ("failed", "no_folder"))
+
+    def test_a_cancelled_task_can_still_be_reverted(self):
+        def work(folder, n):
+            (self.root / "a.py").write_text("half", newline="\n")
+        page = self.gemini(work)
+        page.busy_polls = 10**6
+        out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, surface="app", worker=self.start(page))
+        end = time.time() + 10
+        while self.store.get(out["task_id"])["phase"] != "wait" and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(api.cancel(self.store, out["task_id"])["state"], "cancelled")
+        self.assertEqual(api.revert(self.store, out["task_id"])["restored"], ["a.py"])
+
+    def test_a_web_task_still_carries_everything(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        with mock.patch.object(gemini, "owns_profile", lambda *a: True), mock.patch.object(gemini, "browser_path", lambda: Path("chrome.exe")):
+            self.store.kv_set("hwnd:web:Default", "7")
+            _, out = self.run_task(page, root=self.root, surface="web:Default", mode="chat")
+        self.assertEqual(out["state"], "done")
+        self.assertTrue(page.sent[0][1].startswith(f"把 x 改成 2（任务 {out['task_id']}-1）：帮我改一下这个项目"))
+        self.assertIn("x = 1", page.sent[0][1])
+
+
+class FolderListTests(unittest.TestCase):
+    def test_the_list_of_the_account_that_is_signed_in(self):
+        base = Path(tempfile.mkdtemp(prefix="gdock-local-"))
+        project = base / "work" / "p"
+        project.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(base)}):
+            self.assertEqual((folders.available(), folders.covering(project)), (False, None))
+            (base / "Gemini").mkdir()
+            (base / "Google/Gemini/Config").mkdir(parents=True)
+            accounts_ = {"a": {"userAlias": "user1", "mounted": [str(base)]}, "b": {"userAlias": "user3", "mounted": [str(base / "work"), str(base / "other")], "byChat": {"c_12ab": [str(base / "work")]}}}
+            (base / "Gemini/connected_folders.json").write_text(json.dumps({"version": 2, "accounts": accounts_}))
+            (base / "Google/Gemini/Config/account_config").write_bytes(b'"\x05user32\t\n\x05user1\x10\x022\t\n\x05user3\x10\x02')
+            real = Path(os.path.realpath(base / "work"))
+            self.assertEqual((folders.available(), folders.covering(project), folders.attached("12ab"), folders.attached("ff")), (True, real, [real], []))
+            self.assertEqual((folders.inside(project, real), folders.inside(real, real), folders.covering(base)), ("p", "", None))
+
+
 class SetupTests(unittest.TestCase):
     E = {"command": "py", "args": ["mcp"]}
 
@@ -1238,6 +2782,15 @@ class SetupTests(unittest.TestCase):
         new = setup._codex('[mcp_servers.geminidock]\ncommand = "old"\nenabled = false\nenv_vars = ["A"]\n[mcp_servers.geminidock.env]\nX = "1"\n', self.E)
         self.assertIn('"enabled" = false\n"env_vars" = ["A"]', new)
         self.assertIn('[mcp_servers.geminidock.env]\nX = "1"', new)
+
+    def test_the_shell_command_is_added_once(self):
+        block = setup.shell_block({"command": "C:\\it's\\python.exe", "args": ["-X", "utf8", "C:\\d\\geminidock.py", "mcp"]})
+        self.assertIn("& 'C:\\it''s\\python.exe' '-X' 'utf8' 'C:\\d\\geminidock.py' @args", block)
+        for old in (b"", b"$a = 1", "\ufeff# \u4e2d\u6587\r\nfoo\r\n".encode(), "# \u4e2d\u6587\r\n".encode("utf-16"), "# caf\u00e9\n".encode("utf-8")):
+            new = setup.shell_profile(old, block, True)
+            self.assertTrue(new.startswith(old.rstrip(b"\r\n")) or not old)
+            self.assertEqual(setup.shell_profile(new, block, True), new)
+            self.assertEqual(setup.shell_profile(new, block.replace("it", "at"), True).count(b"g\0e\0m\0i\0n\0i\0d\0o\0c\0k\0 \0>" if b"\0" in new else b"geminidock >"), 1)
 
     def test_codex_config_it_cannot_edit_is_left_alone(self):
         for old in ('mcp_servers = { geminidock = { command = "x" } }\n', 'mcp_servers = { other = { command = "x" } }\n', 'broken = \n', 'mcp_servers.geminidock.command = "x"\n'):
@@ -1279,9 +2832,25 @@ class McpTests(unittest.TestCase):
 
     def test_arguments_are_checked(self):
         store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")
-        for name, args in (("dispatch", {**BRIEF}), ("dispatch", {**BRIEF, "dir": str(HERE), "apply": "false"}), ("wait", {}), ("status", {"nope": 1}), ("dispatch", {**BRIEF, "dir": str(HERE), "files": [42]})):
+        for name, args in (("dispatch", {**BRIEF}), ("dispatch", {**BRIEF, "dir": str(HERE), "apply": "false"}), ("dispatch", {**BRIEF, "dir": str(HERE), "model": 123}), ("wait", {}), ("status", {"nope": 1}), ("dispatch", {**BRIEF, "dir": str(HERE), "files": [42]})):
             with self.assertRaises(BadRequest):
                 mcp.call_tool(store, name, args)
+
+    def test_null_arguments_in_tools_call_succeed(self):
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "status", "arguments": None}},
+        ]
+        proc = subprocess.Popen([sys.executable, str(HERE.parent / "geminidock.py"), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        for m in msgs:
+            proc.stdin.write(json.dumps(m).encode() + b"\n")
+        proc.stdin.flush()
+        by_id = {r["id"]: r for r in (json.loads(proc.stdout.readline()) for _ in range(2))}
+        proc.stdin.close()
+        proc.wait(10)
+        proc.stdout.close()
+        self.assertIn("result", by_id[2])
+        self.assertFalse(by_id[2]["result"]["isError"])
     def test_handshake_and_errors(self):
         msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},

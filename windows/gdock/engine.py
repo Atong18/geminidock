@@ -6,20 +6,23 @@ a new worker can continue a task without sending a message twice or applying a c
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from . import accounts
-from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
+from . import accounts, folders
+from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer, NoModel, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from . import gemini
 from .gemini import Driver
-from .protocol import Answer, marker, next_message, parse_answer
-from .store import AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, Store, nothing_sent, open_choice
+from .protocol import Answer, folder_file, folder_message, next_message, parse_answer, report_status, whose
+from .store import AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, STATE_DIR, Store, nothing_sent, open_choice
 from .workspace import Workspace, write_file
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
@@ -35,6 +38,12 @@ MAX_WINDOW_FAILURES = 6
 MAX_WINDOW_FAILURES_AUTO = 3  # before a task that may go to any account tries the next one
 MAX_RESPAWNS = 5
 HUMAN_WAIT = 2 * 3600.0
+STALL = 180.0  # seconds without any visible change before the page is loaded anew; doubles every time
+# All that Gemini says when its own side fails, as seen on 28 December 2026.
+_ERROR_ANSWER = re.compile(r"\b(?:encounter(?:ed|ing) an error|something went wrong)\b|(?:遇到|出现|发生|遇到了|出现了|发生了)(?:一个|一些|点)?(?:错误|问题)|出了(?:点|些)?(?:错|问题)|出错了|發生錯誤|出了點問題", re.I)
+# Its stock phrases for "not me", which on 28 December 2026 it now and then gave to a harmless task and did it when asked again.
+_REFUSAL = re.compile(r"我?只是(?:一个|个)?(?:大型)?语言模型|\b(?:just|only|as) an? (?:\w+ )?language model\b", re.I)
+MAX_REFUSALS = 2  # how often a refused task is explained once more
 LABELS = {"pass": "通过", "fail": "失败", "known": "没有新增失败，这些在任务开始前就失败"}
 
 
@@ -48,6 +57,26 @@ def failing_tests(output: str) -> set[str]:
 def test_name(test_id: str) -> str:
     """`tests/x.py::Cls::test_a` and `test_a (x.Cls.test_a)` both give `test_a`."""
     return test_id.split("::")[-1].split(" ")[0]
+
+
+def in_folder(task: dict) -> bool:
+    """Does Gemini edit the project itself, in a folder that is connected to the desktop app?"""
+    return task["options"].get("via") == "folder"
+
+
+def before(task_id: str) -> Path:
+    """Where the project's files are kept as they were before Gemini's last round."""
+    return STATE_DIR / "before" / task_id
+
+
+def settle(ws: Workspace, task_id: str) -> tuple[list[str], list[str]]:
+    """Note what Gemini changed so far, so that it can be shown and reverted. See Workspace.collect."""
+    if not (before(task_id) / "seen.json").exists():
+        return [], []
+    changed, outside = ws.collect(before(task_id))
+    if changed:
+        ws.write_patch()
+    return changed, outside
 
 
 class Finished(Exception):
@@ -158,9 +187,19 @@ class Worker:
                         accounts.recovered(self.store, task["surface"])
                         self.say("已恢复，继续执行")
                 except UserBusy as exc:
+                    accounts.give_way(self.store, task["surface"])
+                    if self._move_on(exc):
+                        failures, human_since = 0, 0.0
+                        continue
                     self.say(str(exc))
                     self.sleep(5)
                     self._extend(began)
+                except ScreenLocked as exc:
+                    self.say(str(exc))
+                    self.sleep(5)
+                    self._extend(began)
+                except NoAnswer as exc:
+                    self._no_answer(exc)
                 except AccountChanged as exc:
                     self.say(str(exc))
                     self._line_up(self.task()["options"])
@@ -185,6 +224,9 @@ class Worker:
                     self.say(str(exc))
                     self.sleep(5)
                 except WindowUnavailable as exc:
+                    if self._locked():  # it was locked in the middle; the next try says so and waits
+                        self._extend(began)
+                        continue
                     failures += 1
                     if failures >= MAX_WINDOW_FAILURES_AUTO and self._move_on(exc):
                         failures, human_since = 0, 0.0
@@ -193,6 +235,7 @@ class Worker:
                     if failures >= MAX_WINDOW_FAILURES:
                         raise Finished("failed", str(exc), exc.code) from exc
                     if failures == 3 and self.driver.surface != "app":
+                        self.driver.dismiss(only_mine=False)
                         self.store.kv_set(f"hwnd:{self.driver.surface}", "")  # open a fresh window
                     self.sleep(5 * failures)
         except Finished as end:
@@ -201,6 +244,12 @@ class Worker:
             raise
         except Exception as exc:
             return self._finish(Finished("failed", f"{type(exc).__name__}: {exc}", getattr(exc, "code", "internal")))
+
+    def _locked(self) -> bool:
+        try:
+            return self.driver.locked()
+        except GdockError:
+            return False
 
     def _extend(self, began: float) -> None:
         """Time spent waiting for the person does not use up the task's time limit."""
@@ -235,17 +284,48 @@ class Worker:
             self.sleep(2)
 
     def _move_on(self, exc: GdockError) -> bool:
-        """The account cannot be used. If it was chosen for this task and nothing was sent yet, line up for another one."""
+        """The account cannot be used, or the person is using its window. If it was chosen for this task and nothing
+        was sent yet, line up for another one."""
         task, surface = self.task(), self.driver.surface
-        if not (task["options"].get("auto") and nothing_sent(task)) or not accounts.view(self.store).choices(task["mode"], without=surface):
+        if not (task["options"].get("auto") and nothing_sent(task)):
             return False
-        if not isinstance(exc, accounts.BLOCKING):
+        view = accounts.view(self.store)
+        others = view.choices(task["mode"], without=surface, models=task["options"].get("models"))
+        if not others or isinstance(exc, UserBusy) and all(map(view.yielding, others)):
+            return False
+        if not isinstance(exc, (*accounts.BLOCKING, UserBusy)):
             accounts.trouble(self.store, surface, exc)
+        self.driver.dismiss()
         self.store.log(self.id, f"{surface} 用不了，换一个账号：{exc}")
         self._line_up({**task["options"], "skipped": {**task["options"].get("skipped", {}), surface: str(exc)}})
         return True
 
+    def _no_answer(self, exc: NoAnswer) -> None:
+        """Gemini does not react, or only with an error. One more try, then say so and leave the account in peace for a while.
+
+        The task does not go on to another account: if Google holds the account back, passing the same message
+        around is what makes it worse.
+        """
+        task = self.task()
+        if self.count("no_answer") == 1:
+            if task["conv_id"]:
+                self.say(f"{exc}，请它再做一次")
+                self._next_round("上次你只回了一句出错。请从头照 brief.md 做一遍。" if in_folder(task) else
+                                 "Your last answer was only an error message. Do the task from my first message now, and answer in full in the format described there.")
+            else:
+                self.say(f"{exc}，换一个新窗口再试")
+                self.driver.renew()
+                self.count("send_lookups", reset=True)
+            return
+        self._give_up(task, exc)
+
+    def _give_up(self, task: dict, exc: NoAnswer) -> None:
+        accounts.trouble(self.store, task["surface"], exc)
+        raise Finished("failed", f"{exc}。试了两次都这样，可能是网络或代理中断、Gemini 服务出错，也可能是 Google 限制了这个账号。它先休息一小时，不要马上重派；"
+                       "可以自己在 Gemini 里发一句话，看能不能正常回答，恢复后在设置菜单里选它并重新检查。", exc.code)
+
     def _line_up(self, options: dict) -> None:
+        options = {k: v for k, v in options.items() if k not in ("via", "inside", "prompts")}  # the next account may work differently
         self.set(surface=AUTO, state=QUEUED, account="", options=options)
         self._wait_turn()
 
@@ -269,7 +349,7 @@ class Worker:
         checks = opts.get("checks") or []
         if not checks or not opts.get("apply", True) or "baseline" in opts or task["round"] != 1 or task["sending"] or task["conv_id"] or self.ws.touched():
             return
-        base = {}
+        base, folder = {}, in_folder(task)
         for command in checks:
             self.say(f"发送前先在原样的项目上跑一遍验收命令：{command}")
             ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
@@ -277,98 +357,190 @@ class Worker:
                 return
             base[command] = {"ok": ok, "failed": sorted(failing_tests(output))}
         broken = [f"- `{c}`" + (": " + ", ".join(b["failed"][:30]) if b["failed"] else " (fails, no test names found)") for c, b in base.items() if not b["ok"]]
-        prompt = self.prompt(task)
+        prompt = self.dir / "brief.md" if folder else self.prompt(task)
         if broken and "# Already failing" not in prompt.read_text("utf-8"):
             write_file(prompt, (prompt.read_text("utf-8") + "\n\n# Already failing before your changes\nThese acceptance checks fail on the project as it is now. "
                                 "Unless the task is about them, leave them alone and mention them in the report; only new failures are sent back to you.\n"
                                 + "\n".join(broken) + "\n").encode("utf-8"))
         self.set(options={**self.task()["options"], "baseline": base})
 
+    def _use_folder(self, task: dict) -> None:
+        """In the desktop app Gemini reads the brief and edits the project itself, so all we type is one sentence."""
+        root = Path(task["dir"])
+        mount = folders.covering(root)
+        if mount is None:
+            raise NeedsHuman(f"Gemini 桌面端还没有关联这个项目的文件夹。请在 Gemini 桌面端打开 设置 → 任务 → 已关联的文件夹，点「添加文件夹」，选 {root}"
+                             "（选它的上级文件夹也行，里面的项目以后都不用再加）。加好后任务自动继续")
+        opts, brief, inside = task["options"], self.dir / "brief.md", folders.inside(root, mount)
+        text = brief.read_text("utf-8")
+        if "## 怎么交付" not in text:
+            write_file(brief, folder_file(text, 1, opts.get("apply", True), opts.get("files")).encode("utf-8"))
+        write_file(self.dir / "round-1.typed.md", folder_message(self.id, 1, inside, title=opts.get("title", "")).encode("utf-8"))
+        self.set(options={**opts, "via": "folder", "inside": inside, "prompts": {**opts.get("prompts", {}), "1": "round-1.typed.md"}})
+
     def _send(self, task: dict) -> None:
         n = task["round"]
+        if task["surface"] == "app" and folders.available() and nothing_sent(task) and not in_folder(task):
+            self._use_folder(task)
+            task = self.task()
         self._baseline(task)
         task = self.task()
         text = self.prompt(task).read_text("utf-8")
-        with self.driver.session() as ui:
+        pause = 0.0
+        with self.driver.session(lock_timeout=30.0, conv_id=task["conv_id"]) as ui:
             if task["sending"]:
                 tries = self.count("send_lookups")
                 found = ui.find_round(self.id, n, task["conv_id"], task["account"], search=tries <= 3)
                 if found:
                     self._sent(n, found)
                     return
-                if tries < 3 and found is None:
+                renewed = task["counters"].get("no_answer")  # it hung on the page, and a fresh one does not know it either
+                if tries < 3 and found is None and not renewed:
                     self.say(f"核对第 {n} 轮消息是否已经发出")
-                    self.sleep(4)
-                    return
-                if found is None:  # sending again could start the same task twice
-                    raise NeedsHuman(f"无法确认第 {n} 轮消息是否已经发出。请在 Gemini 里找开头是 {marker(self.id, n)} 的消息并打开那条对话，任务会自动继续；如果确实没有，请先取消任务，再重新派发或追问")
-                self.say(f"确认第 {n} 轮消息没有发出，重新发送")
-                self.set(sending=0)
-            account, first, names = task["account"], bool(task["options"].get("auto")) and n == 1 and not task["conv_id"], accounts.surfaces()
-            allowed = lambda kv: not first or not accounts.View(kv, names).barred(task["surface"])  # noqa: E731
-            if not allowed(self.store.kv_all("account")):
-                ui.drop_draft(ui.read(), self.id, n)
-                raise AccountChanged(f"{task['surface']} 已停用，换一个账号")
+                    pause = 4.0
+                elif found is None and not renewed:
+                    raise NeedsHuman(f"无法确认第 {n} 轮消息是否已经发出。请在 Gemini 里找写着 {self.id} 的消息（第 {n} 轮）并打开那条对话，任务会自动继续；如果确实没有，请先取消任务，再重新派发或追问")
+                else:
+                    self.say(f"确认第 {n} 轮消息没有发出，重新发送")
+                    self.set(sending=0)
+            if not pause:
+                account, first, names = task["account"], bool(task["options"].get("auto")) and n == 1 and not task["conv_id"], accounts.surfaces()
+                allowed = lambda kv: not first or not accounts.View(kv, names).barred(task["surface"])  # noqa: E731
+                if not allowed(self.store.kv_all("account")):
+                    ui.drop_draft(ui.read(), self.id, n)
+                    raise AccountChanged(f"{task['surface']} 已停用，换一个账号")
 
-            def committing() -> None:
-                if not self.store.begin_send(self.id, self.owner, allowed):
-                    raise AccountChanged(f"{task['surface']} 刚刚被停用，换一个账号")
-            if task["conv_id"]:
-                page = ui.open_conversation(task["conv_id"], account)
-                if page.generating:
-                    self.sleep(3)
+                def committing() -> None:
+                    if not self.store.begin_send(self.id, self.owner, allowed):
+                        raise AccountChanged(f"{task['surface']} 刚刚被停用，换一个账号")
+                if task["conv_id"]:
+                    page = ui.open_conversation(task["conv_id"], account)
+                    if page.generating:
+                        pause = 3.0
+                    elif page.turn(self.id, n):
+                        self._sent(n, task["conv_id"])
+                        return
+                else:
+                    if first and accounts.view(self.store).managed and ui.ready().account != account:
+                        self._confirm_account(ui, task)
+                    mode = "task" if in_folder(task) else task["mode"]  # only there Gemini gets at the folder
+                    page = ui.start_conversation(mode)
+                    ui.check_account(page, account)
+                    if in_folder(task):
+                        mount = folders.covering(task["dir"])
+                        if mount is None:
+                            raise WindowUnavailable("项目的文件夹刚刚被取消关联")
+                        ui.attach_folder(mount)
+                    account = account or page.account
+                    self.set(account=account)
+                    accounts.recovered(self.store, task["surface"], task_mode=mode == "task")
+            if not pause:
+                known = accounts.view(self.store).rows.get(task["surface"], {})
+                requested = task["options"].get("models")
+                wanted = gemini.MODELS if requested is None else requested
+                locked_keys = gemini.model_keys(known.get("locked", []))
+                allowed_models = [m for m in wanted if gemini.model_key(m) not in locked_keys]
+                if wanted and not allowed_models:
+                    raise NoModel(f"{task['surface']} 用不了 {'或'.join(wanted)}，这个账号先不用", list(wanted))
+                model, locked = ui.use_model(allowed_models)
+                if locked or (model and model != known.get("model")):
+                    merged = list(known.get("locked", []))
+                    seen = set(locked_keys)
+                    for m in locked:
+                        k = gemini.model_key(m)
+                        if k and k not in seen:
+                            merged.append(m)
+                            seen.add(k)
+                    accounts.remember(self.store, task["surface"], model=model or known.get("model", ""), locked=sorted(merged))
+                self.say(f"正在发送第 {n} 轮" + (f"（{model}）" if model else ""))
+                if in_folder(task):
+                    self.ws.snapshot(before(self.id))
+                self.count("send_lookups", reset=True)
+                try:
+                    conv_id = ui.send(text, self.id, n, task["conv_id"], account, committing=committing)
+                except SendUncertain as exc:
+                    self.say(str(exc))
                     return
-                if page.turn(self.id, n):  # it had been sent after all and only showed up now
-                    self._sent(n, task["conv_id"])
-                    return
-            else:
-                if first and accounts.view(self.store).managed and ui.ready().account != account:
-                    self._confirm_account(ui, task)  # before anything on the page is changed
-                page = ui.start_conversation(task["mode"])
-                ui.check_account(page, account)
-                account = account or page.account
-                self.set(account=account)
-                accounts.recovered(self.store, task["surface"], task_mode=task["mode"] == "task")
-            known = accounts.view(self.store).rows.get(task["surface"], {})
-            model, locked = ui.use_model([m for m in gemini.MODELS if m not in known.get("locked", [])])
-            if locked or model != known.get("model"):
-                accounts.remember(self.store, task["surface"], model=model, locked=sorted({*known.get("locked", []), *locked}))
-            self.say(f"正在发送第 {n} 轮" + (f"（{model}）" if model else ""))
-            self.count("send_lookups", reset=True)
-            try:
-                # `sending` is recorded right before the click: a crash from there on means "look first".
-                conv_id = ui.send(text, self.id, n, task["conv_id"], account, committing=committing)
-            except SendUncertain as exc:
-                self.say(str(exc))
+                self._sent(n, conv_id)
                 return
-            self._sent(n, conv_id)
+        self.sleep(pause)
 
     def _sent(self, n: int, conv_id: str) -> None:
         self.set(conv_id=conv_id, sending=0, phase="wait")
         self.count("idle", reset=True)
+        self.count("nav_away", reset=True)
         self.say(f"第 {n} 轮已发送，Gemini 处理中")
 
     # ---- wait --------------------------------------------------------------------------
 
     def _wait(self, task: dict) -> None:
         n, conv_id, started = task["round"], task["conv_id"], self.prompt(task).stat().st_mtime
-        with self.driver.session() as ui:
+        pause = 0.0
+        checked_ready = False
+        with self.driver.session(lock_timeout=30.0, conv_id=conv_id) as ui:
             page = ui.read()
             if page.conv_id != conv_id:
                 page = ui.open_conversation(conv_id, task["account"])
-            elif page.dialog or page.signed_out:
-                ui.ready()
+            elif page.dialog or page.signed_out or page.consent or page.upsell is not None or page.decline is not None:
+                page = ui.ready()
+                checked_ready = True
+                if page.upsell is not None or page.decline is not None:
+                    if ui.in_use():
+                        raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
+                    raise WindowUnavailable("Gemini 页面上有未关闭的提示，稍后再试")
+                if page.conv_id != conv_id:
+                    page = ui.open_conversation(conv_id, task["account"])
             if page.turn(self.id, n) is None:
-                page = ui.until(lambda p: p.conv_id == conv_id and p.turn(self.id, n), 12)
-                if page is None:
-                    raise WindowUnavailable(f"对话 {conv_id} 里暂时看不到第 {n} 轮消息")
-            if not page.generating:
-                # The stop button can vanish a moment before the last line is painted.
-                page = ui.until(lambda p: p.generating or self._is_done(p, n), 1.5) or ui.read()
+                page = ui.until(lambda p: (p.conv_id == conv_id and p.turn(self.id, n)) or p.dialog or p.signed_out or p.consent or p.upsell is not None or p.decline is not None, 12) or ui.read()
+                if page.conv_id != conv_id:
+                    pause = 1.0
+                elif page.dialog or page.signed_out or page.consent or page.upsell is not None or page.decline is not None:
+                    if checked_ready and (page.upsell is not None or page.decline is not None):
+                        if ui.in_use():
+                            raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
+                        raise WindowUnavailable("Gemini 页面上有未关闭的提示，稍后再试")
+                    page = ui.ready()
+                    if page.upsell is not None or page.decline is not None:
+                        if ui.in_use():
+                            raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
+                        raise WindowUnavailable("Gemini 页面上有未关闭的提示，稍后再试")
+                    pause = 1.0
+                elif page.turn(self.id, n) is None:
+                    if whose(page.draft) == (self.id, n):
+                        raise WindowUnavailable(f"对话 {conv_id} 里第 {n} 轮消息仍在输入框里（可能未成功发出）")
+                    seen_rounds = [t.round for t in page.turns if t.task_id == self.id]
+                    raise WindowUnavailable(f"对话 {conv_id} 里暂时看不到第 {n} 轮消息（可见轮次：{seen_rounds or '无'}，生成中：{page.generating}）")
+            if pause:
+                pass
+            else:
+                if not page.generating:
+                    page = ui.until(lambda p: p.generating or self._is_done(p, n), 1.5) or ui.read()
+                if page.conv_id != conv_id:
+                    pause = 1.0
+                else:
+                    turns = [t for t in (page.turn(self.id, k) for k in range(task["counters"].get("span", n), n + 1)) if t]
+                    title = task["options"].get("title")
+                    if title and not task["options"].get("named") and not page.generating and self._is_done(page, n):  # Gemini has given it a name of its own by now
+                        self.set(options={**self.task()["options"], "named": True})  # once; after that the name is the person's
+                        ui.rename(page, title)
+        if pause:
             if page.conv_id != conv_id:
-                return  # the person just opened another conversation; nothing on this page is ours
-            turns = [t for t in (page.turn(self.id, k) for k in range(task["counters"].get("span", n), n + 1)) if t]
+                away = self.count("nav_away")
+                if away >= 5:
+                    self.count("nav_away", reset=True)
+                    raise WindowUnavailable(f"页面持续离开对话 {conv_id}（当前 {page.url or '无'}），稍后重试")
+            self.sleep(pause)
+            return
+        if task["counters"].get("nav_away"):
+            self.count("nav_away", reset=True)
+        if in_folder(task) and n == 1 and not task["options"].get("attached"):
+            if folders.attached(conv_id):
+                self.set(options={**self.task()["options"], "attached": True})
+            elif not page.generating and self.count("no_folder") >= 3:
+                raise Finished("failed", "消息发出去了，但 Gemini 没有把项目文件夹挂到这段对话上，所以它看不到项目。请在 Gemini 桌面端确认这个文件夹已经关联，然后重派。", "no_folder")
         if not page.generating and self._is_done(page, n):
+            if task["counters"].get("no_answer"):
+                self.count("no_answer", reset=True)
             write_file(self.file(n, "reply.json"), json.dumps([[t.round, t.segments] for t in turns], ensure_ascii=False).encode("utf-8"))
             self.set(phase="process")
             return
@@ -376,10 +548,28 @@ class Worker:
             raise Finished("failed", f"Gemini 提示额度或频率受限：{page.limit}", "rate_limited")
         if page.generating:
             self.count("idle", reset=True)
-        elif self.count("idle") >= IDLE_POLLS:
+            if self._stalled(page, n):
+                self._refresh(self.task())
+                return
+        else:
+            idle, said = self.count("idle"), page.turn(self.id, n).text().strip()
+            if idle >= 2 and len(said) < 300 and _ERROR_ANSWER.search(said):
+                raise NoAnswer(f"Gemini 只回了一句出错：{said[:80]}")
+            if idle >= 2 and len(said) < 300 and _REFUSAL.search(said):
+                if self.count("refused") > MAX_REFUSALS:
+                    raise Finished("failed", f"Gemini 一直不肯做这件活，回答是：{said}\n换个说法再派，或者改用任务模式（mode=task）。", "refused")
+                self.say("Gemini 说它做不了，跟它说明这是一件改代码的活，请它再做一次")
+                self._next_round("刚才的回答不对题。这是一件普通的改代码的活，" + ("请从头照 brief.md 做一遍。" if in_folder(task) else
+                                 "要求和文件都在这个对话的第一条消息里（有附件就打开附件）。请从头做一遍，按那里说的格式完整回答。"))
+                return
+        if not page.generating and idle >= IDLE_POLLS:
             if self.count("nudges") > MAX_NUDGES:
                 raise Finished("failed", "Gemini 多次中途停下，没有给出完整结果。", "stalled")
             self.say("Gemini 中途停下了，催它继续")
+            if in_folder(task):
+                said = page.turn(self.id, n).text().strip()[-1500:]
+                self._next_round("你停下了，但还没有写结果文件。从停下的地方接着做，把剩下的做完。" + (f"\n\n你停下前说的是：\n{said}" if said else ""), keep_span=True)
+                return
             self._next_round("You stopped before finishing. Continue from where you stopped and complete the task. "
                              "Do not repeat blocks that were already complete; send again in full any block that was cut off.", keep_span=True)
             return
@@ -387,13 +577,68 @@ class Worker:
         elapsed = time.time() - started
         self.sleep((3 if elapsed < 60 else 6 if elapsed < 300 else 12) + (3 if crowded else 0))
 
+    def report(self, n: int) -> str:
+        """What Gemini wrote about a round it did in the folder, '' if there is nothing yet."""
+        path = self.dir / f"report-{n}.md"
+        return path.read_bytes()[:200_000].decode("utf-8-sig", "replace").strip() if path.is_file() else ""
+
+    def _stalled(self, page, n: int) -> bool:
+        """Has nothing changed on the page for a while? The answer may be lost on its way, which the page never notices."""
+        c, now = self.task()["counters"], time.time()
+        seen = hashlib.sha256(repr(page.turn(self.id, n).segments).encode()).hexdigest()[:12]
+        if c.get("seen") != [n, seen]:
+            self.set(counters={**c, "seen": [n, seen], "seen_at": now})
+            return False
+        return now - c["seen_at"] > STALL * 2 ** c.get("refreshed", 0)
+
+    def _refresh(self, task: dict) -> None:
+        """Load the conversation anew, as a person would. An answer that is still being written goes on there. If Gemini
+        opens another page instead, or the conversation without our last message, that message never got through and is
+        sent once more. A page that merely stays empty says nothing: sending again could have the work done twice."""
+        n, conv_id = task["round"], task["conv_id"]
+        self.say("Gemini 几分钟没有动静，刷新页面看看")
+        self.count("refreshed")
+        self.driver.renew()
+        with self.driver.session(lock_timeout=30.0, conv_id=conv_id) as ui:
+            page = ui.ready()
+            if self.driver.surface == "app" and page.conv_id != conv_id:
+                with contextlib.suppress(NeedsHuman):  # it is not in the sidebar
+                    page = ui.open_conversation(conv_id, task["account"])
+            page = ui.until(lambda p: p.conv_id == conv_id and p.turn(self.id, n), 25) or ui.read()
+            gone = page.editor is not None and page.conv_id != conv_id
+            without = page.conv_id == conv_id and bool(page.turns) and not page.turn(self.id, n)
+            self.set(counters={**self.task()["counters"], "seen": None, "seen_at": time.time()})
+            if not (gone or without):
+                return
+        lost = NoAnswer("消息发出去了，但 Gemini 没有收到，对话里没有它")
+        if self.count("no_answer") > 1:
+            self._give_up(task, lost)
+        self.say(f"{lost}，重新发一次")
+        self.set(phase="send", sending=0, conv_id=conv_id if n > 1 else "")
+
     def _is_done(self, page, n: int) -> bool:
+        if in_folder(self.task()):
+            return page.turn(self.id, n) is not None and bool(self.report(n))
         turn = page.turn(self.id, n)
         return bool(turn) and parse_answer(turn.segments, self.id, n).done
 
     # ---- process -----------------------------------------------------------------------
 
+    def _process_folder(self, task: dict) -> None:
+        n, opts = task["round"], task["options"]
+        changed, outside = settle(self.ws, self.id)
+        report = self.report(n)
+        if changed:
+            self.say(f"第 {n} 轮改了 {len(changed)} 个文件：{'、'.join(changed[:6])}")
+        if changed and not opts.get("apply", True):
+            report += "\n\n## 说好只出方案，但这些文件变了\n" + "\n".join(f"- {p}" for p in changed) + "\n可以用 revert 撤销。"
+        if outside:
+            report += "\n\n## 范围之外也有文件变了\n可能是 Gemini 改的，也可能是你自己改的，没有动它们，请检查：\n" + "\n".join(f"- {p}" for p in outside[:50])
+        self._verify(task, Answer(report=report, status=report_status(report)))
+
     def _process(self, task: dict) -> None:
+        if in_folder(task):
+            return self._process_folder(task)
         n = task["round"]
         ans = merge([parse_answer([tuple(s) for s in segs], self.id, k) for k, segs in json.loads(self.file(n, "reply.json").read_text("utf-8"))])
         opts = task["options"]
@@ -428,6 +673,11 @@ class Worker:
             self._next_round(f"{before}Here are the files you asked for. Continue the task.{note}\n\n# Current file contents\n{body or '(none)'}")
             return
 
+        self._verify(task, ans)
+
+    def _verify(self, task: dict, ans: Answer) -> None:
+        """Run the acceptance commands on what is in the project now; the end of the task, or another round."""
+        n, opts = task["round"], task["options"]
         checks = opts.get("checks") or []
         results = []
         if checks and opts.get("apply", True):
@@ -446,8 +696,10 @@ class Worker:
             if failed:
                 if ans.status == "blocked":
                     raise Finished("blocked", self._report(ans, results))
-                self._send_back("Your changes were applied, but these acceptance checks fail:\n\n````text\n" + "\n\n".join(failed).replace("````", "'```") +
-                                "\n````\n\nFix the cause (not the check) and send the additional changes. SEARCH must match the files as they are now.",
+                output = "\n\n````text\n" + "\n\n".join(failed).replace("````", "'```") + "\n````\n\n"
+                self._send_back(f"改动已经在项目里了，但下面的验收命令没有通过：{output}找到原因改好，不要改验收命令本身。" if in_folder(task) else
+                                f"Your changes were applied, but these acceptance checks fail:{output}"
+                                "Fix the cause (not the check) and send the additional changes. SEARCH must match the files as they are now.",
                                 give_up=Finished("failed", self._report(ans, results), "checks_failed"))
                 return
 
@@ -484,8 +736,12 @@ class Worker:
     def _next_round(self, body: str, keep_span: bool = False) -> None:
         task = self.task()
         n = task["round"] + 1
-        self.file(n, "prompt.md").write_text(next_message(self.id, n, body), "utf-8")
-        counters = {**task["counters"], "idle": 0, "send_lookups": 0, "span": task["counters"].get("span", task["round"]) if keep_span else n}
+        if in_folder(task):
+            (self.dir / f"round-{n}.md").write_text(folder_file(body, n, task["options"].get("apply", True)), "utf-8")
+        title = task["options"].get("title", "")
+        text = folder_message(self.id, n, task["options"].get("inside", ""), f"round-{n}.md", title) if in_folder(task) else next_message(self.id, n, body, title)
+        self.file(n, "prompt.md").write_text(text, "utf-8")
+        counters = {**task["counters"], "idle": 0, "nav_away": 0, "send_lookups": 0, "span": task["counters"].get("span", task["round"]) if keep_span else n}
         self.set(round=n, phase="send", sending=0, counters=counters)
 
     # ---- end ---------------------------------------------------------------------------
@@ -501,7 +757,7 @@ class Worker:
         if task["phase"] != "wait" or not task["conv_id"]:
             return
         try:
-            with self.driver.session(lock_timeout=30) as ui:
+            with self.driver.session(lock_timeout=30, conv_id=task["conv_id"]) as ui:
                 if ui.open_conversation(task["conv_id"], task["account"]).generating:
                     ui.stop(task["conv_id"])
         except GdockError:
@@ -509,7 +765,11 @@ class Worker:
 
     def _finish(self, end: Finished) -> str:
         task = self.task()
+        if end.state != "done" and not task["conv_id"]:
+            self.driver.dismiss()  # nothing was sent there, so nobody needs that window
         left = self.ws.abandon()
+        settle(self.ws, self.id)
+        shutil.rmtree(before(self.id), ignore_errors=True)
         touched = self.ws.touched()
         lines = [f"状态: {end.state}", "", end.report.strip()]
         if touched:

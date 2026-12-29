@@ -169,8 +169,8 @@ class Store:
     def claim_slot(self, task_id: str, owner: str, limit: int, look: Callable[[dict[str, str]], "View"] | None = None) -> str:
         """Move queued -> running when it is this task's turn. Returns '' on success, else what it waits for.
 
-        A task whose account is open gets one here: the best plan that has a free slot, and among equals the
-        least busy one. Tasks that came first go first, unless they cannot start yet. `look` turns the stored account records into a view; it is called inside the
+        A task whose account is open gets one here: the highest score of View.choices that has a free slot, and among
+        equals the least busy one. Tasks that came first go first, unless they cannot start yet. `look` turns the stored account records into a view; it is called inside the
         transaction, so an account that was just switched off is never taken.
         """
         now = time.time()
@@ -187,14 +187,18 @@ class Store:
             if same_dir:
                 return f"任务 {same_dir['task_id']} 正在改同一个目录"
             view = look(self._kv(db, "account")) if look else None
-            per_mode = {m: view.choices(m) for m in ("task", "chat")} if view else {}
+            cached: dict[tuple[str, tuple[str, ...] | None], dict[str, tuple[int, str]]] = {}
 
             def account(t: dict) -> str:
                 return t["account"] or (view.account(t["surface"]) if view else "")
 
             def options(t: dict) -> dict[str, tuple[int, str]]:
                 if open_choice(t) and view and view.managed:
-                    return per_mode[t["mode"]]
+                    models = t["options"].get("models")
+                    key = (t["mode"], None if models is None else tuple(models))
+                    if key not in cached:
+                        cached[key] = view.choices(t["mode"], models=models)
+                    return cached[key]
                 if t["surface"] == AUTO or (open_choice(t) and view and view.barred(t["surface"])):
                     return {}
                 return {t["surface"]: (0, account(t))}
@@ -209,6 +213,11 @@ class Store:
             mine, open_to_me = options(me), free(me)
             if not mine:
                 return NO_ACCOUNT
+            if view and not view.prefs["together"]:  # Google takes several accounts at work on one computer for pooling
+                running = {account(t) or t["surface"] for t in busy if t["state"] == RUNNING}
+                open_to_me = {s: v for s, v in open_to_me.items() if not running - {mine[s][1] or s}}
+                if not open_to_me:
+                    return "一次只用一个账号，另一个账号上的任务结束后再开始"
             if not open_to_me:
                 return f"{'、'.join(mine)} 已各有 {limit} 个任务在跑" if len(mine) > 1 else f"{next(iter(mine))} 已有 {limit} 个任务在跑"
 
@@ -221,9 +230,10 @@ class Store:
             ahead = sum(map(rival, alive))
             if ahead:
                 return f"前面还有 {ahead} 个任务"
-            surface = min(open_to_me, key=open_to_me.get)  # best plan, then least busy; the first one wins a tie
+            surface = min(open_to_me, key=open_to_me.get)  # highest score, then least busy; the first one wins a tie
             db.execute("UPDATE tasks SET state=?, surface=?, account=?, started=CASE WHEN started=0 THEN ? ELSE started END WHERE task_id=?",
                        (RUNNING, surface, mine[surface][1] if open_choice(me) else me["account"], now, task_id))
+            db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (f"account-used:{mine[surface][1] or surface}", str(now)))
             return ""
 
     def begin_send(self, task_id: str, lease: str, allowed: Callable[[dict[str, str]], bool]) -> bool:

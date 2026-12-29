@@ -1,4 +1,4 @@
-"""Register the MCP server with a host agent. Existing config files are backed up first."""
+"""Register the MCP server with a host agent, or the command with PowerShell. Existing config files are backed up first."""
 
 from __future__ import annotations
 
@@ -105,8 +105,54 @@ def _claude_code(e: dict) -> str:
     return "已接入 Claude Code（用户级），新开会话后生效"
 
 
+def shell_block(e: dict) -> str:
+    quote = lambda s: "'" + s.replace("'", "''") + "'"  # noqa: E731
+    run = " ".join(map(quote, [e["command"], *e["args"][:-1]]))  # all but "mcp"
+    return f"# >>> {NAME} >>>\nfunction {NAME} {{ & {run} @args }}\nSet-Alias -Name /{NAME} -Value {NAME}\n# <<< {NAME} <<<\n"
+
+
+def shell_profile(old: bytes, block: str, newer: bool) -> bytes:
+    """The start file with our block replaced or added, in the encoding it has. `newer` is PowerShell 7, which reads
+    UTF-8 where Windows PowerShell takes a file without a mark for the local code page."""
+    code = next((c for mark, c in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")) if old.startswith(mark)), "" if old else "utf-8-sig")
+    code = code or ("utf-8" if newer else "mbcs")
+    text = old.decode(code)
+    eol = "\r\n" if "\r\n" in text or not text else "\n"
+    text = re.sub(rf"(?ms)^# >>> {NAME} >>>.*?^# <<< {NAME} <<<[ \t]*\r?\n?", "", text)
+    text += eol if text and not text.endswith("\n") else ""
+    return (text + block.replace("\n", eol)).encode(code)
+
+
+def _powershell(e: dict) -> str:
+    done = []
+    for exe in ("powershell", "pwsh"):
+        if not shutil.which(exe):
+            continue
+        out = subprocess.run([exe, "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $PROFILE.CurrentUserAllHosts; Get-ExecutionPolicy"],
+                             capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace").stdout.strip().splitlines()
+        if len(out) < 2:
+            continue
+        path = Path(os.path.realpath(out[0].strip("\ufeff")))
+        old = path.read_bytes() if path.exists() else b""
+        try:
+            new = shell_profile(old, shell_block(e), exe == "pwsh")
+        except UnicodeError as exc:
+            raise GdockError(f"{path} 的编码认不出来，没有改动。请手动加入：\n{shell_block(e)}") from exc
+        if new != old:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if old:
+                shutil.copy2(path, path.with_name(f"{path.name}.{time.strftime('%Y%m%d-%H%M%S')}.bak"))
+            write_file(path, new)
+        done.append(str(path) + ("（这个 PowerShell 不允许运行脚本，要先执行 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned）" if out[1] in ("Restricted", "AllSigned") else ""))
+    if not done:
+        raise GdockError("没找到 PowerShell")
+    return f"已写入 {'、'.join(done)}。新开的 PowerShell 里输入 geminidock 或 /geminidock 就会打开设置菜单"
+
+
 def install(agent: str) -> str:
     home, e = Path.home(), entry()
+    if agent == "powershell":
+        return _powershell(e)
     if agent == "print":
         return json.dumps({"mcpServers": {NAME: e}}, ensure_ascii=False, indent=2)
     if agent == "claude-code":

@@ -1,24 +1,34 @@
 """The Gemini accounts on this computer: what plan each is on, and which ones may take a task.
 
 `scan` opens every browser profile once and remembers what it saw. From then on a task that names no
-account goes to the best plan with a free slot (the choice itself is made in Store.claim_slot).
+account goes to the best plan with a free slot (the choice itself is made in Store.claim_slot), or where the
+person's own settings (PREFS, changed with `geminidock`) send it.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import time
 
 from . import gemini
-from .errors import AccountBlocked, GdockError, NoModel, NoTaskMode, UnsupportedLayout, WindowBusy
+from .errors import AccountBlocked, BadRequest, GdockError, NoModel, NoTaskMode, ScreenLocked, UnsupportedLayout, WindowBusy
 from .store import NEEDS_HUMAN, RUNNING, Store
 
 RETRY_AFTER = 3600.0  # an account that stopped working gets another try after this long
 SCAN_LIFETIME = 900.0  # a scan cut into several calls counts as one for this long
 ALLOW_FREE = os.environ.get("GEMINIDOCK_ALLOW_FREE") == "1"  # free accounts, or ones whose plan was never seen
 SCAN_ONE = 25.0  # seconds for one account when the whole scan has a time limit
+YIELD_FOR = 180.0  # how long new tasks keep out of a window the person was seen using
+
+# What the person chose. `default` is a window and `account` who was signed in there at that time: it is the
+# account that counts, so its other windows do too, and the same window does not once someone else signs in.
+PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "models": [], "free": False}
+WHERE = {"auto": "网页优先，没有网页可用再用桌面应用", "app-first": "桌面应用优先，再用网页", "web": "只用网页", "app": "只用桌面应用"}
+ROTATE = {"first": "默认账号优先，用不了才换别的", "turns": "所有可用账号轮流（容易被 Google 当成多号刷量）", "only": "只用默认账号"}
+TOGETHER = {False: "一次只用一个账号，别的任务排队", True: "几个账号可以同时跑（容易被 Google 当成多号刷量）"}
 
 
 def rank(plan: str) -> int:
@@ -38,49 +48,102 @@ class View:
         self.names = names
         self.managed = bool(kv.get("account-scanned"))  # was a scan ever completed
         self.off = {k.partition(":")[2] for k, v in kv.items() if k.startswith("account-off:") and v}  # also those not listed right now
-        self.rows = {s: json.loads(kv[f"account:{s}"]) for s in names if f"account:{s}" in kv}
+        every = {k.partition(":")[2]: json.loads(v) for k, v in kv.items() if k.startswith("account:")}
+        self.rows = {s: every[s] for s in names if s in every}
         self.now = time.time()
+        self.prefs = {**PREFS, **json.loads(kv.get("account-prefs") or "{}")}
+        self.used = {k.partition(":")[2]: float(v) for k, v in kv.items() if k.startswith("account-used:")}  # when it last got a task
+        # Accounts a scan has seen, in whichever window. One of them signing in elsewhere is no stranger.
+        self.known = {r["enrolled"] for r in every.values() if r.get("enrolled")} | {k.partition(":")[2] for k in kv if k.startswith("account-id:")}
+        self.off_accounts = {a for s in self.off for a in (every.get(s, {}).get("enrolled"), every.get(s, {}).get("account")) if a}
+        # The plan belongs to the Google account, so the latest look at it counts in all of its windows.
+        plans: dict[str, tuple[float, str]] = {}
+        for r in every.values():
+            if r.get("account") and r.get("plan"):
+                plans[r["account"]] = max(plans.get(r["account"], (0.0, "")), (r.get("plan_at", r.get("checked", 0.0)), r["plan"]))
+        for r in self.rows.values():
+            if r.get("account") in plans:
+                r["plan"] = plans[r["account"]][1]
 
     def account(self, surface: str) -> str:
         """Who was seen there. Nothing before a scan: what `check` once noted may be long out of date."""
         return self.rows.get(surface, {}).get("account", "") if self.managed else ""
 
+    def stranger(self, r: dict) -> bool:
+        """Is someone signed in there whom no scan has seen, or who was switched off where the scan saw them?"""
+        who = r.get("account", "")
+        return who != r.get("enrolled") and (who not in self.known or who in self.off_accounts)
+
+    def yielding(self, surface: str) -> bool:
+        """Is the person using that window themselves?"""
+        return self.rows.get(surface, {}).get("in_use_until", 0) > self.now
+
+    def is_default(self, surface: str) -> bool:
+        """Is it the account the person chose? The same Google account in another window is."""
+        chosen = self.prefs["default"]
+        who = self.prefs["account"] or self.account(chosen)
+        return bool(chosen) and (self.account(surface) == who if who and self.account(surface) else surface == chosen)
+
+    def passed_over(self, surface: str) -> str:
+        """Why the person's settings keep tasks away from a window that would work, or ''."""
+        where = self.prefs["where"]
+        if where in ("web", "app") and (surface == "app") != (where == "app"):
+            return f"设置成{WHERE[where]}"
+        return "设置成只用默认账号" if self.prefs["rotate"] == "only" and self.prefs["default"] and not self.is_default(surface) else ""
+
     def barred(self, surface: str) -> bool:
         """Switched off, or plain "web", which may be any profile, while one of them is switched off."""
         return surface in self.off or (surface == "web" and bool(self.off))
 
-    def why_not(self, surface: str, mode: str) -> str:
+    def why_not(self, surface: str, mode: str, models: list[str] | None = None) -> str:
         """Why this account gets no task, or ''.
 
-        `enrolled` is the Google account the scan saw there. Whoever signs in later has to be scanned first.
+        `enrolled` is the Google account the scan saw there. Another account that was scanned may take its place;
+        one that never was has to be scanned first.
         """
         r = self.rows.get(surface, {})
+        wanted = (self.prefs["models"] or gemini.MODELS) if models is None else models
         if surface in self.off:
             return "已停用"
         if not r.get("scanned"):  # only `check` has looked at it, or nobody
             return "还没识别，请重新扫描"
-        if gemini.MODELS and set(gemini.MODELS) <= set(r.get("locked", [])):
-            return f"用不了 {'或'.join(gemini.MODELS)}（套餐不够），换套餐后请重新扫描"
+        if wanted and gemini.model_keys(wanted) <= gemini.model_keys(r.get("locked", [])):
+            return f"用不了 {'或'.join(wanted)}（套餐不够），换套餐后请重新扫描"
         if not r.get("ready") and not (r.get("enrolled") and self.now - r["checked"] > RETRY_AFTER):
             return r.get("problem") or "不可用"
-        if not ALLOW_FREE and rank(r.get("plan", "")) == 0:
+        if not self.free() and rank(r.get("plan", "")) == 0:
             return "免费账号，不使用" if r.get("plan") else "没读到套餐，不使用"
-        if not r.get("enrolled") or r.get("account") != r["enrolled"]:
-            return "登录的账号和扫描时不同，请重新扫描" if r.get("enrolled") else "没看到登录的是哪个账号，请重新扫描"
+        if not r.get("account"):
+            return "没看到登录的是哪个账号，请重新扫描"
+        if self.stranger(r):
+            return "登录的账号在别处已停用" if r["account"] in self.off_accounts else "登录了没扫描过的账号，请重新扫描"
         return "没有任务模式，只能接 mode=chat" if mode == "task" and r.get("task_mode") is False else ""
 
-    def choices(self, mode: str, without: str = "") -> dict[str, tuple[int, str]]:
-        """Accounts that may take a task: surface -> (rank, account). The same Google account counts once."""
+    def free(self) -> bool:
+        return ALLOW_FREE or self.prefs["free"]
+
+    def choices(self, mode: str, without: str = "", models: list[str] | None = None) -> dict[str, tuple[int, str]]:
+        """Accounts that may take a task: surface -> (score, account), the highest score first in line and among equals
+        the first one. The same Google account counts once.
+
+        Unless the person wants it the other way round, a browser window of our own comes before the desktop app,
+        which is where the person is likely to work. Windows the person is using right now are left out as long as
+        there is another one.
+        """
         out: dict[str, tuple[int, str]] = {}
-        for s in self.names if self.managed else ():
-            if s != without and not self.why_not(s, mode) and self.account(s) not in [a for _, a in out.values()]:
-                out[s] = (rank(self.rows[s].get("plan", "")), self.account(s))
-        return out
+        app_first, turns = self.prefs["where"] == "app-first", self.prefs["rotate"] == "turns"
+        for s in sorted(self.names if self.managed else (), key=lambda s: (self.yielding(s), (s == "app") != app_first)):
+            if s != without and not self.why_not(s, mode, models) and not self.passed_over(s) and self.account(s) not in [a for _, a in out.values()]:
+                score = rank(self.rows[s].get("plan", "")) + 10 * (app_first and s == "app") + 100 * self.is_default(s)
+                out[s] = (0 if turns else score, self.account(s))
+        if turns:
+            out = dict(sorted(out.items(), key=lambda i: self.used.get(i[1][1], 0.0)))  # whoever has waited longest
+        return {s: v for s, v in out.items() if not self.yielding(s)} or out
 
     def unscanned(self) -> list[str]:
         """Profiles that were added, or where someone else signed in, since the last scan."""
         def new(r: dict) -> bool:
-            return not r.get("scanned") or bool(r.get("enrolled")) and r.get("account") != r["enrolled"]
+            return not r.get("scanned") or bool(r.get("enrolled")) and self.stranger(r)
         return [s for s in self.names if s not in self.off and new(self.rows.get(s, {}))] if self.managed else []
 
     def listing(self, busy: list[str]) -> list[dict]:
@@ -89,12 +152,13 @@ class View:
         out = []
         for s in self.names:
             r = self.rows.get(s, {})
-            state = self.why_not(s, "chat")
+            state = self.why_not(s, "chat") or self.passed_over(s)
             if not state and owner.get(r["account"], s) != s:
                 state = f"和 {owner[r['account']]} 是同一个账号，不重复使用"
             elif not state:
-                state = f"可用，但{self.why_not(s, 'task')}" if self.why_not(s, "task") else "可用"
-            out.append({"surface": s, "plan": r.get("plan", ""), "account": r.get("label", ""), "model": r.get("model", ""), "state": state, "running": busy.count(s)})
+                state = f"可用，但{self.why_not(s, 'task')}" if self.why_not(s, "task") else "可用，你正在用，先派给别的账号" if self.yielding(s) else "可用"
+            out.append({"surface": s, "plan": r.get("plan", ""), "account": r.get("label", ""), "model": r.get("model", ""), "state": state, "running": busy.count(s),
+                        **({"default": True} if self.is_default(s) else {})})
         return sorted(out, key=lambda i: (not i["state"].startswith("可用"), -rank(i["plan"]), self.names.index(i["surface"])))
 
 
@@ -102,8 +166,97 @@ def view(store: Store) -> View:
     return View(store.kv_all("account"), surfaces())
 
 
+def _busy(store: Store) -> list[str]:
+    return [t["surface"] for t in store.recent(200, active_only=True) if t["state"] in (RUNNING, NEEDS_HUMAN)]
+
+
 def listing(store: Store) -> list[dict]:
-    return view(store).listing([t["surface"] for t in store.recent(200, active_only=True) if t["state"] in (RUNNING, NEEDS_HUMAN)])
+    return view(store).listing(_busy(store))
+
+
+def next_up(store: Store, mode: str = "task") -> str:
+    """The window a new task would go to now, or ''."""
+    choices, busy = view(store).choices(mode), _busy(store)
+    return max(choices, key=lambda s: (s not in busy, choices[s][0]), default="")
+
+
+def default_trouble(store: Store) -> str:
+    """Why new tasks do not go to the chosen account first, or ''."""
+    v = view(store)
+    chosen = v.prefs["default"]
+    if not chosen or any(map(v.is_default, v.choices("chat"))) and v.prefs["rotate"] != "turns":
+        return ""
+    if v.prefs["rotate"] == "turns":
+        return "现在是轮流用，默认账号不会优先"
+    if not v.managed:
+        return "账号还没扫描过，先用 accounts 扫描一次"
+    mine = [s for s in v.names if v.is_default(s)]
+    if v.prefs["where"] == "app" and "app" not in mine:
+        return ("设置成只用桌面应用，但它现在登录的不是默认账号，" + ("所以没有账号可用" if v.prefs["rotate"] == "only" else "任务会用它登录着的账号")
+                + "。要用默认账号，请在 Gemini 桌面端切换过去")
+    if any(v.yielding(s) and not v.why_not(s, "chat") for s in mine):
+        return "你正在用默认账号的窗口，新任务先派给别的账号"
+    if any(v.rows.get(s, {}).get("needs_extension") for s in mine):
+        return ("默认账号要先装一次小扩展，" + ("装好之前没有账号可用" if v.prefs["rotate"] == "only" else "装好之前先派给别的账号")
+                + "。在终端运行 geminidock，在「用哪个账号」里选它，会带着你装")
+    reasons = [(bool(v.passed_over(s)), v.why_not(s, "chat") or v.passed_over(s)) for s in mine]
+    return f"默认账号现在用不了：{min(reasons)[1]}" if reasons else "默认账号的浏览器用户已经不在了，请重新选"
+
+
+def set_prefs(store: Store, **changes) -> dict:
+    """Change what the person chose. Values are checked here, so that every way to get here behaves the same."""
+    for name, allowed in (("where", WHERE), ("rotate", ROTATE)):
+        if name in changes and changes[name] not in allowed:
+            raise BadRequest(f"{name} 只能是 {'、'.join(allowed)}，收到 {changes[name]!r}")
+    new = {**view(store).prefs, **changes}
+    if new["default"] and new["default"] not in surfaces():
+        if "default" in changes:
+            raise BadRequest(f"没有这个账号：{new['default']}")
+        new["default"] = ""  # that browser profile was deleted
+    if "default" in changes:
+        new["account"] = view(store).account(new["default"]) if new["default"] else ""
+    if new["rotate"] == "only" and not new["default"]:
+        if changes.get("rotate") == "only":
+            raise BadRequest("要先选一个默认账号，才能只用它")
+        new["rotate"] = "first"
+    if changes.get("default"):
+        switch(store, changes["default"], True)
+    store.kv_set("account-prefs", json.dumps(new, ensure_ascii=False))
+    return new
+
+
+def people(store: Store) -> dict[str, dict]:
+    """Who is behind every window: surface -> mail, name of the browser profile, id of the account.
+
+    For the person's own screen only: addresses never go to a host agent. What Gemini showed counts; for a
+    window that was not looked at yet it is the address the browser profile itself is signed in with.
+    """
+    v, profiles = view(store), gemini.profile_people()
+    short = lambda mail: hashlib.sha256(mail.encode()).hexdigest()[:12]  # noqa: E731  # as in `Page.account`
+    by_account = {short(mail): mail for _, mail in profiles.values() if mail}
+    out = {}
+    for s in v.names:
+        name, mail = profiles.get(s.partition(":")[2], ("", ""))
+        r = v.rows.get(s, {})
+        out[s] = {"name": name, "mail": by_account.get(r["account"], r.get("label", "")) if r.get("account") else mail, "id": r.get("account") or (short(mail) if mail else s)}
+    return out
+
+
+def find(store: Store, word: str) -> str:
+    """The window meant by `word`: a surface, a profile folder, or an address or profile name, also a part of it."""
+    want, who, v = word.strip().casefold(), people(store), view(store)
+    if not want:
+        raise BadRequest("没有写是哪个账号")
+    exact = lambda s, p: want in (s.casefold(), s.partition(":")[2].casefold(), p["mail"].casefold(), p["mail"].partition("@")[0].casefold())  # noqa: E731
+    named = lambda s, p: want == p["name"].casefold()  # noqa: E731
+    part = lambda s, p: want in p["mail"].casefold() or want in p["name"].casefold()  # noqa: E731
+    for test in (exact, named, part):
+        hits = [s for s, p in who.items() if test(s, p)]
+        if len({who[s]["id"] for s in hits}) == 1:
+            return min(hits, key=lambda s: (s == "app", bool(v.why_not(s, "chat"))))
+        if hits:
+            raise BadRequest(f"{word} 对得上好几个账号：{'、'.join(hits)}，请写完整一点")
+    raise BadRequest(f"没有找到账号 {word}，用 accounts 查看有哪些")
 
 
 def switch(store: Store, surface: str, on: bool) -> None:
@@ -111,7 +264,22 @@ def switch(store: Store, surface: str, on: bool) -> None:
 
 
 def remember(store: Store, surface: str, **seen) -> None:
-    store.kv_merge(f"account:{surface}", checked=time.time(), **seen)
+    now = time.time()
+    old = json.loads(store.kv_get(f"account:{surface}") or "{}") if seen.get("account") else {}
+    if seen.get("plan"):
+        seen.setdefault("plan_at", now)
+    elif old.get("account") == seen.get("account"):
+        seen.pop("plan", None)  # it was not on screen this time
+    if seen.get("account") and "locked" not in seen and old.get("locked") and old.get("account") != seen["account"]:
+        seen["locked"] = []  # that was about someone else's plan
+    if seen.get("enrolled"):
+        store.kv_set(f"account-id:{seen['enrolled']}", "1")
+    store.kv_merge(f"account:{surface}", checked=now, **seen)
+
+
+def give_way(store: Store, surface: str) -> None:
+    """The person is using that window: send new tasks elsewhere for a while."""
+    store.kv_merge(f"account:{surface}", in_use_until=time.time() + YIELD_FOR)
 
 
 def trouble(store: Store, surface: str, exc: GdockError) -> None:
@@ -120,7 +288,14 @@ def trouble(store: Store, surface: str, exc: GdockError) -> None:
         remember(store, surface, task_mode=False)
     elif isinstance(exc, NoModel) and exc.locked:
         old = json.loads(store.kv_get(f"account:{surface}") or "{}").get("locked", [])
-        remember(store, surface, ready=False, problem=str(exc), locked=sorted({*old, *exc.locked}))
+        merged = list(old)
+        seen = gemini.model_keys(merged)
+        for m in exc.locked:
+            k = gemini.model_key(m)
+            if k and k not in seen:
+                merged.append(m)
+                seen.add(k)
+        remember(store, surface, locked=sorted(merged))  # `why_not` compares it with the models that are wanted
     else:
         remember(store, surface, ready=False, problem=str(exc))
 
@@ -137,9 +312,9 @@ def recovered(store: Store, surface: str, task_mode: bool = False) -> None:
 def inspect(store: Store, surface: str, enroll: bool = False, limit: float = float("inf")) -> dict:
     """Look at one account without sending anything.
 
-    `enroll` is for the scan: the account that is signed in may take tasks from now on, and a browser window
-    opened for the look is closed again. The result has `busy` if there was no chance to look, and `left_open`
-    if that window is still there.
+    `enroll` is for the scan: the account that is signed in may take tasks from now on. A browser window opened
+    for the look is closed again, except when `check` found something in it that only the person can clear.
+    The result has `busy` if there was no chance to look, and `left_open` if that window is still there.
     """
     def note(seen: dict) -> dict:
         old, found = json.loads(store.kv_get(f"account:{surface}") or "{}"), dict(seen)
@@ -163,18 +338,24 @@ def inspect(store: Store, surface: str, enroll: bool = False, limit: float = flo
     try:
         with driver.session(lock_timeout=30) as ui:
             ui.alert = False  # a look around does not ask the person for anything
+            wanted = False
             try:
-                seen = {"ready": True, "problem": "", **ui.describe()}
+                seen = {"ready": True, "problem": "", "needs_extension": False, **ui.describe()}
             except GdockError as exc:
-                seen = {"ready": False, "problem": str(exc)}
+                if driver.locked():
+                    raise ScreenLocked("电脑锁屏了，解锁后再检查账号") from exc
+                seen, wanted = {"ready": False, "problem": str(exc)}, isinstance(exc, AccountBlocked)
+                if isinstance(exc, UnsupportedLayout):
+                    page = ui.read()
+                    seen.update(needs_extension=True, account=page.account, label=page.account_label, plan=page.plan)
             note(seen)  # before the window is free again: the next one to use it may know better
-            if enroll and driver.opened:
+            if driver.opened and (enroll or not wanted):
                 closed = False
                 with contextlib.suppress(GdockError):
                     closed = driver.close_window(ui)
                 seen = seen if closed else {**seen, "left_open": True}
             return seen
-    except WindowBusy as exc:  # says nothing about the account, so what we knew stays
+    except (WindowBusy, ScreenLocked) as exc:  # says nothing about the account, so what we knew stays
         return {"ready": False, "problem": str(exc), "busy": True}
     except GdockError as exc:
         return note({"ready": False, "problem": str(exc)})

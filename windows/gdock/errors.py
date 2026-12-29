@@ -27,6 +27,12 @@ class UserBusy(GdockError):
     code = "user_busy"
 
 
+class ScreenLocked(GdockError):
+    """The computer is locked, so no page is painted. That is nobody's fault and ends by itself."""
+
+    code = "screen_locked"
+
+
 class NeedsHuman(GdockError):
     """Only the person can clear this: sign-in, consent, confirmation card, wrong account."""
 
@@ -63,6 +69,12 @@ class SendUncertain(GdockError):
     """Send was pressed but not confirmed. The caller must look for the message before sending again."""
 
     code = "send_uncertain"
+
+
+class NoAnswer(GdockError):
+    """Gemini has the message and does nothing with it: the page hangs, or all it says is that something went wrong."""
+
+    code = "no_answer"
 
 
 class LeaseLost(GdockError):

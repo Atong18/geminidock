@@ -21,6 +21,7 @@ from .protocol import Answer, file_block
 TASK_ROOT = ".gemini-task"
 MAX_FILE_BYTES = 200_000
 MAX_TREE_LINES = 400
+MAX_KEPT_BYTES = 20_000_000  # larger files are only watched, not copied, before Gemini edits a project itself
 CREATE_NO_WINDOW = 0x08000000
 _SKIP_DIRS = {".git", TASK_ROOT, "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build", "target", ".idea", ".vs"}
 _SECRET = re.compile(r"(^|/)(\.env(\..*)?|\.netrc|\.npmrc|\.pypirc|id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]*\.(pem|key|p12|pfx|kdbx|ppk)|credentials(\.json)?|secrets?\.(json|ya?ml|toml|env))$", re.I)
@@ -396,6 +397,59 @@ class Workspace:
         shutil.rmtree(self.task_dir / "backup", ignore_errors=True)
         (self.task_dir / "backup-absent.txt").unlink(missing_ok=True)
         return sorted(restored)
+
+    # ---- when Gemini edits the project itself ------------------------------------------
+
+    def snapshot(self, store: Path) -> None:
+        """Remember every file as it is now, outside the project: Gemini works in there and would find the copies.
+
+        Called before every message, so what the person changed in between is not taken for Gemini's work.
+        """
+        files, seen = store / "files", {}
+        old = self._seen(store)
+        for rel in self.all_files():
+            path = self.root / rel
+            try:
+                stat = path.stat()
+                mark = [stat.st_size, stat.st_mtime_ns]
+                if stat.st_size <= MAX_KEPT_BYTES and (old.get(rel) != mark or not (files / rel).exists()):
+                    (files / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, files / rel)
+            except OSError:  # gone or locked in this very moment
+                continue
+            seen[rel] = mark
+        for rel in set(old) - set(seen):
+            (files / rel).unlink(missing_ok=True)
+        store.mkdir(parents=True, exist_ok=True)
+        write_file(store / "seen.json", json.dumps(seen, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _seen(store: Path) -> dict[str, list[int]]:
+        return json.loads(read_file(store / "seen.json") or b"{}")
+
+    def collect(self, store: Path) -> tuple[list[str], list[str]]:
+        """What changed since the snapshot: (files inside the allowed scope, files outside of it).
+
+        The first kind gets a backup and can be reverted. The second is only reported: it may just as well be
+        the person who changed those.
+        """
+        old, now, changed, outside = self._seen(store), {}, [], []
+        for rel in self.all_files():
+            with contextlib.suppress(OSError):
+                stat = (self.root / rel).stat()
+                now[rel] = [stat.st_size, stat.st_mtime_ns]
+        for rel in sorted(old.keys() | now.keys()):
+            if old.get(rel) == now.get(rel):
+                continue
+            before = read_file(store / "files" / rel) if rel in old else None
+            if rel in old and rel in now and before is not None and before == read_file(self.root / rel):
+                continue  # saved again without a change
+            if (self.allow and not matches(rel, self.allow)) or (rel in old and before is None):
+                outside.append(rel)
+                continue
+            self._backup(rel, before)
+            changed.append(rel)
+        return changed, outside
 
     # ---- checks ------------------------------------------------------------------------
 

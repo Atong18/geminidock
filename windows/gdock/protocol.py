@@ -1,8 +1,10 @@
 """The text contract with Gemini: what we send, and how its answer is parsed.
 
-Gemini cannot see this computer, so files travel inside the message and changes come back as
-marked blocks. Every message starts with a task/round marker and every answer must end with the
-matching DONE line; that pair is what ties a reply to exactly one task.
+In the desktop app Gemini works in a folder the person connected: the message is one sentence that names the
+brief in `.gemini-task`, the changes are made in the project itself, and the report is a file (see `folder_message`).
+
+On the web it cannot see this computer, so files travel inside the message and changes come back as marked
+blocks. There every message starts with the task's number and every answer must end with the matching line.
 """
 
 from __future__ import annotations
@@ -36,12 +38,80 @@ TEMPLATE = """## 背景
 """
 
 
-def marker(task_id: str, round_no: int) -> str:
-    return f"[GDOCK task={task_id} round={round_no}]"
+_ID = r"\d{4}-\d{6}-[0-9a-f]{6}"
+# How a message of ours is recognised on the page. The last form was used until December 2026.
+_OURS = re.compile(rf"任务 ({_ID})-(\d+)）?：|\.gemini-task/({_ID})/(?:brief|round-(\d+)[\w-]*)\.md|\[GDOCK task=(\S+) round=(\d+)\]")
+
+
+def whose(text: str) -> tuple[str, int] | None:
+    """(task, round) of a message we wrote, or None for anybody else's."""
+    m = _OURS.search(text[:600])
+    return (m.group(1) or m.group(3) or m.group(5), int(m.group(2) or m.group(4) or m.group(6) or 1)) if m else None
+
+
+def marker(task_id: str, round_no: int, title: str = "") -> str:
+    """How every message begins. The name of the task comes first: Gemini names a conversation after its beginning."""
+    return f"{title}（任务 {task_id}-{round_no}）：" if title else f"任务 {task_id}-{round_no}："
+
+
+def task_title(given: str, goal: str) -> str:
+    """The name of a task: what the caller says, or else how the goal begins."""
+    text = given.strip() or re.split(r"[，。；：,;:\n]|\. ", goal.strip().lstrip("-*#0123456789.、 "))[0]
+    text = re.sub(r"\s+", " ", re.sub(r"[：（）\x00-\x1f]", " ", text)).strip()
+    return text if len(text) <= 30 else text[:29].rstrip() + "…"
 
 
 def done_line(task_id: str, round_no: int) -> str:
-    return f"GDOCK-DONE {task_id}#{round_no}"
+    return f"完成 {task_id}-{round_no}"
+
+
+FILE_TO_RELAY = "geminidock-file:"  # see extension/helper.js
+
+
+def as_file(message: str, task_id: str, round_no: int) -> tuple[str, str, str]:
+    """The same message as one sentence and a file: (what is typed, name of the file, its content)."""
+    head, _, body = message.partition("\n\n")
+    head = head[:head.index("：") + 1]
+    typed = "帮我改一下这个项目，要求和文件都在附件里，按附件里说的格式回答。" if round_no == 1 else "接着上面的来，内容在附件里，还是按原来的格式回答。"
+    return head + typed, f"说明-{task_id}-{round_no}.md", body
+
+
+def folder_message(task_id: str, round_no: int, inside: str = "", file: str = "", title: str = "") -> str:
+    """What is typed in the desktop app. `inside`: where the project is, seen from the connected folder ('' if it is that folder)."""
+    at = f"{inside}/" if inside else ""
+    where = f"项目在 {inside} 里，只改这个文件夹。" if inside else ""
+    title = f"{title}：" if title else ""
+    if round_no == 1:
+        return f"{title}先看 {at}.gemini-task/{task_id}/brief.md，按里面写的改这个项目。{where}改完把结果写到同一个文件夹的 report-1.md。"
+    return f"{title}再看一下 {at}.gemini-task/{task_id}/{file}，接着改。{where}改完把结果写到同一个文件夹的 report-{round_no}.md。"
+
+
+def folder_file(body: str, round_no: int, apply: bool = True, files: list[str] | None = None) -> str:
+    """The content of the brief, or of what comes after it, for a Gemini that works in the folder."""
+    look = "## 相关文件\n" + "\n".join(f"- {f}" for f in files) + "\n\n" if files else ""
+    return body.strip() + "\n\n" + look + delivery(round_no, apply)
+
+
+def delivery(round_no: int, apply: bool = True) -> str:
+    """The end of every file that `folder_message` points at."""
+    how = "直接改项目里的文件。" if apply else "这次不要改动项目里的任何文件，把方案和建议的改法写在结果里。"
+    return f"""## 怎么交付
+{how}`.git` 和 `.gemini-task` 里别的文件不要动。验收命令由本地来跑，不用你跑。
+
+全部做完以后，在这个文件所在的文件夹里新建 `report-{round_no}.md`，没做完不要建。第一行写状态，三选一：
+
+状态：完成
+状态：部分完成
+状态：做不了
+
+下面写清楚：做成了什么、改了哪些文件和原因、怎么对应验收标准、还剩什么、有什么要我决定。
+"""
+
+
+def report_status(text: str) -> str:
+    """'ok', 'partial', 'blocked', or '' if the report does not say."""
+    m = re.search(r"^\W*状态\W*(完成|部分完成|做不了)", text, re.M)
+    return {"完成": "ok", "部分完成": "partial", "做不了": "blocked"}[m.group(1)] if m else ""
 
 
 def parse_brief(text: str) -> dict[str, str]:
@@ -139,10 +209,9 @@ def closing(task_id: str, round_no: int) -> str:
     return f"After everything else, write this as the last line, as plain text outside any block:\n{done_line(task_id, round_no)}"
 
 
-def first_message(task_id: str, brief: str, project: str, files: str) -> str:
+def first_message(task_id: str, brief: str, project: str, files: str, title: str = "") -> str:
     parts = [
-        marker(task_id, 1),
-        "You are a coding subagent working on one independent task. This message holds everything you need. Ignore any earlier messages in this conversation.",
+        marker(task_id, 1, title) + "帮我改一下这个项目，要求和文件都在下面，和这个对话前面的内容无关。",
         "# Brief\n" + brief,
         "# Project\n" + project,
     ]
@@ -152,9 +221,9 @@ def first_message(task_id: str, brief: str, project: str, files: str) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def next_message(task_id: str, round_no: int, body: str) -> str:
+def next_message(task_id: str, round_no: int, body: str, title: str = "") -> str:
     return "\n\n".join([
-        marker(task_id, round_no),
+        marker(task_id, round_no, title) + "接着上面的来。",
         body.strip(),
         "Same task, same answer format (@@edit / @@file / @@delete / @@need / @@report blocks in four-backtick `text` fences).",
         closing(task_id, round_no),
@@ -215,12 +284,12 @@ def _parse_pairs(path: str, lines: list[str], problems: list[str]) -> list[tuple
 
 def parse_answer(segments: list[tuple[str, str]], task_id: str, round_no: int) -> Answer:
     ans = Answer()
-    final = done_line(task_id, round_no)
+    final = rf"(?:{re.escape(done_line(task_id, round_no))}|{re.escape(f'GDOCK-DONE {task_id}#{round_no}')})"
     prose = []
     for kind, body in segments:
         if kind == "text":
             # It must end a line: "…#1" is not "…#10", and a sentence about the line is not the line.
-            end = re.search(rf"(?:^|\s){re.escape(final)}[ \t]*$", body, re.M)
+            end = re.search(rf"(?:^|\s){final}[ \t]*$", body, re.M)
             if end:
                 ans.done = True
                 body = (body[:end.start()] + body[end.end():]).strip()
@@ -233,7 +302,7 @@ def parse_answer(segments: list[tuple[str, str]], task_id: str, round_no: int) -
         while pos < len(lines):
             m = _HEAD.match(lines[pos])
             if not m:
-                if lines[pos].strip() == final:
+                if re.fullmatch(final, lines[pos].strip()):
                     ans.done = True
                 pos += 1
                 continue

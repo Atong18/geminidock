@@ -7,14 +7,19 @@ import sys
 import threading
 
 from . import __version__, api
+from .accounts import ROTATE, WHERE
 from .errors import BadRequest, GdockError
 from .protocol import SECTIONS
 from .store import Store
 
 INSTRUCTIONS = """把一件独立的工作派给用户的 Gemini（桌面端或网页端的任务模式）在后台完成。
-Gemini 看不到你和用户的对话，也看不到这台电脑，所以 background / goal / scope / acceptance 要写到不看上下文也能开工；用 files 附上它必须看的文件（它也可以自己索要）。
+Gemini 看不到你和用户的对话，所以 background / goal / scope / acceptance 要写到不看上下文也能开工；用 files 写明它必须看的文件。
+派到桌面端时，Gemini 直接在用户关联过的项目文件夹里读写，消息里只有一句话；提示要关联文件夹时原样告诉用户，那一步只能他自己做。派到网页端时文件内容会随消息发过去。
 流程：dispatch 立即返回 task_id，然后反复调用 wait 直到 state 不是 queued/running。结束后先检查 result 和 git diff，再决定是否用 followup 让同一个 Gemini 对话返工。
-账号默认自动分配：优先用套餐高、空闲的账号。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
+账号默认自动分配：先照用户自己的设置（默认账号、网页还是桌面应用、怎么轮换），再按套餐高低挑空闲的，会避开用户正在用的窗口。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
+账号的问题自己处理，不要停下来让用户挑：提示要重新扫描就调用 accounts(rescan=true) 再派；用户点名的账号用不了，而 accounts 里还有可用的，就不填 surface 直接派，事后说明换成了哪个、为什么。只有用户说过只能用那个账号，或者一个可用的都没有时才问。
+用户说以后默认用哪个账号、只用网页端、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
+有几件互不相关的活就分别 dispatch，它们会自己排队。error=no_answer 表示 Gemini 一直不回应或只说出错，把 result 里的说明告诉用户，不要马上重派，也不要点名别的账号再试。
 state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。"""
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -29,6 +34,7 @@ def _tool(name: str, description: str, props: dict, required=()) -> dict:
 TOOLS = [
     _tool("dispatch", "派一件新任务给 Gemini，立即返回 task_id。改动由本机程序写入项目并运行验收命令，不合格会自动退回 Gemini 修改。", {
         "dir": {**_STR, "description": "项目文件夹绝对路径"},
+        "title": {**_STR, "description": "任务名，十来个字说清是哪件活，如「修复登录超时」。会写在消息最前面，也是 Gemini 里那条对话的名字；不填就取目标的开头"},
         "background": {**_STR, "description": "背景：项目是什么、现状、为什么做。写给完全没有上下文的人"},
         "goal": {**_STR, "description": "目标：要实现或修复什么，期望的最终行为"},
         "scope": {**_STR, "description": "范围：允许改什么，禁止动什么"},
@@ -39,6 +45,7 @@ TOOLS = [
         "checks": {**_LIST, "description": "写入改动后在项目目录运行的验收命令，如 python -m pytest -q tests/test_parser.py"},
         "surface": {**_STR, "description": "auto（默认，自动选套餐最高的空闲账号）、app（桌面端）、web（网页端）、web:<浏览器用户目录>（指定账号，如 web:Profile 2）"},
         "mode": {"type": "string", "enum": ["task", "chat"], "description": "task 为任务模式（默认，思考更久）；chat 为普通对话，适合小活"},
+        "model": {**_STR, "description": "指定模型，如 Carbon、Neon、Helium、Hydrogen；可用逗号写备选顺序，如 Carbon,Neon。不填则用用户设置的（默认 Carbon,Neon）"},
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
         "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间"},
     }, ("dir", "background", "goal", "scope", "acceptance")),
@@ -54,6 +61,13 @@ TOOLS = [
         "rescan": {"type": "boolean", "description": "重新识别所有账号；新登录了账号或换了套餐后使用"},
         "enable": {**_LIST, "description": "恢复参与自动分配，如 web:Profile 3"},
         "disable": {**_LIST, "description": "不再参与自动分配"}}),
+    _tool("settings", "查看或修改用户的设置，不填参数就只查看。对之后所有没有点名账号的任务生效，所以只在用户要求时修改。返回里 next 是下一个任务会用的账号，note 是默认账号用不了的原因。", {
+        "default": {**_STR, "description": "默认账号：邮箱或名字的一部分（如 anna）、app、web:Profile 2；auto 为不固定"},
+        "where": {"type": "string", "enum": list(WHERE), "description": "；".join(f"{k} {v}" for k, v in WHERE.items())},
+        "rotate": {"type": "string", "enum": list(ROTATE), "description": "；".join(f"{k} {v}" for k, v in ROTATE.items())},
+        "together": {"type": "boolean", "description": "几个账号能不能同时跑任务，默认 false：一次只用一个账号"},
+        "model": {**_STR, "description": "默认模型，可用逗号写备选顺序，如 Carbon,Neon；auto 恢复原样"},
+        "free": {"type": "boolean", "description": "是否使用免费账号"}}),
     _tool("check", "检查 Gemini 窗口、登录状态和任务模式是否可用，不发送消息。", {"surface": _STR}),
 ]
 
@@ -84,7 +98,7 @@ def call_tool(store: Store, name: str, a: dict) -> dict:
     a = check_arguments(name, a)
     if name == "dispatch":
         brief = {k: str(a.get(k) or "") for k in ("background", "goal", "scope", "acceptance", "constraints")}
-        rest = {k: a[k] for k in ("files", "allow", "checks", "surface", "mode", "apply", "timeout_min") if a.get(k) is not None}
+        rest = {k: a[k] for k in ("title", "files", "allow", "checks", "surface", "mode", "model", "apply", "timeout_min") if a.get(k) is not None}
         return api.dispatch(store, dir=str(a.get("dir") or ""), brief=brief, **rest)
     if name == "wait":
         return api.wait(store, a["task_id"], min(600.0, float(a.get("timeout_sec", 45))))
@@ -98,6 +112,8 @@ def call_tool(store: Store, name: str, a: dict) -> dict:
         return api.revert(store, a["task_id"])
     if name == "accounts":
         return api.list_accounts(store, bool(a.get("rescan")), a.get("enable"), a.get("disable"))
+    if name == "settings":
+        return api.settings(store, **a)
     if name == "check":
         return api.check(store, str(a.get("surface") or "auto"))
     raise GdockError(f"没有这个工具：{name}")
@@ -123,7 +139,7 @@ class Server:
         method, msg_id, params = msg["method"], msg.get("id"), msg.get("params", {})
         if msg_id is None:
             return
-        if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
+        if not isinstance(params, dict) or (params.get("arguments") is not None and not isinstance(params.get("arguments"), dict)):
             self.reply(msg_id, error={"code": -32602, "message": "params must be an object"})
         elif method == "initialize":
             asked = params.get("protocolVersion")
@@ -143,7 +159,7 @@ class Server:
 
     def _call(self, msg_id, params: dict) -> None:
         try:
-            result, failed = call_tool(self.store, params["name"], params.get("arguments", {})), False
+            result, failed = call_tool(self.store, params["name"], params.get("arguments") or {}), False
         except GdockError as exc:
             result, failed = {"error": exc.code, "message": str(exc)}, True
         except Exception as exc:

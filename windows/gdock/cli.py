@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 
 from . import __version__, api
+from .accounts import ROTATE, WHERE
 from .errors import GdockError
 from .protocol import TEMPLATE, parse_brief
 from .store import ACTIVE, NEEDS_HUMAN, STATE_DIR, Store
@@ -22,7 +23,7 @@ def show(data: dict) -> None:
 
 def show_accounts(out: dict) -> None:
     for a in out["accounts"]:
-        print("  ".join(x for x in (f"{a['surface']:<16}", f"{a['plan'] or '-':<6}", a["account"], a["model"] and f"模型 {a['model']}", a["state"], a["running"] and f"正在跑 {a['running']} 个任务") if x))
+        print("  ".join(x for x in (f"{a['surface']:<16}", f"{a['plan'] or '-':<6}", a["account"], a["model"] and f"模型 {a['model']}", a.get("default") and "默认", a["state"], a["running"] and f"正在跑 {a['running']} 个任务") if x))
     if out.get("left_open"):
         print(f"这些窗口正在使用或没能关掉，还开着：{'、'.join(out['left_open'])}", file=sys.stderr)
     if out.get("note"):
@@ -50,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(prog="geminidock", description="把独立任务派给 Gemini 桌面端或网页端，在后台完成并验收。")
     p.add_argument("--version", action="version", version=__version__)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")  # without a command: the settings menu
 
     d = sub.add_parser("dispatch", help="派一件新任务")
     d.add_argument("--dir", required=True, help="项目目录")
@@ -59,7 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--allow", action="append", default=[], help="允许写入的路径或通配，可重复")
     d.add_argument("--check", action="append", default=[], help="验收命令，可重复")
     d.add_argument("--surface", default="auto", help="auto | app | web | web:<浏览器用户目录>")
+    d.add_argument("--title", default="", help="任务名，也是 Gemini 里那条对话的名字；不写就取目标的开头")
     d.add_argument("--mode", default="task", choices=["task", "chat"])
+    d.add_argument("--model", default=None, help="指定模型或逗号分隔备选顺序，如 Carbon,Neon / Helium")
     d.add_argument("--timeout", type=float, default=40, help="时限（分钟）")
     d.add_argument("--no-apply", action="store_true", help="只保存提案，不写入项目")
     d.add_argument("--no-wait", action="store_true", help="派发后立即返回")
@@ -79,10 +82,19 @@ def main(argv: list[str] | None = None) -> int:
     ac.add_argument("--rescan", action="store_true", help="重新识别所有账号")
     ac.add_argument("--enable", action="append", default=[], metavar="SURFACE", help="恢复参与自动分配，可重复")
     ac.add_argument("--disable", action="append", default=[], metavar="SURFACE", help="不参与自动分配，可重复")
+    sub.add_parser("menu", help="打开设置菜单，不写命令也一样")
+    sub.add_parser("use", help="设默认账号，如 use anna、use \"web:Profile 2\"；use auto 取消").add_argument("account")
+    se = sub.add_parser("settings", help="查看或修改设置")
+    se.add_argument("--default", metavar="账号", help="默认账号：邮箱或名字的一部分、web:<浏览器用户目录>、app；auto 为不固定")
+    se.add_argument("--where", choices=list(WHERE), help="；".join(f"{k} {v}" for k, v in WHERE.items()))
+    se.add_argument("--rotate", choices=list(ROTATE), help="；".join(f"{k} {v}" for k, v in ROTATE.items()))
+    se.add_argument("--together", choices=["on", "off"], help="几个账号能不能同时跑任务，默认不能")
+    se.add_argument("--model", help="默认模型，可用逗号写备选顺序；auto 恢复原样")
+    se.add_argument("--free", choices=["on", "off"], help="是否使用免费账号")
     sub.add_parser("template", help="打印任务书模板")
     sub.add_parser("mcp", help="以 stdio MCP 服务运行")
-    s = sub.add_parser("setup", help="把 MCP 服务接入宿主 Agent")
-    s.add_argument("agent", choices=["antigravity", "claude-code", "codex", "cursor", "claude-desktop", "print"])
+    s = sub.add_parser("setup", help="把 MCP 服务接入宿主 Agent；powershell 则加入 geminidock 和 /geminidock 命令")
+    s.add_argument("agent", choices=["antigravity", "claude-code", "codex", "cursor", "claude-desktop", "powershell", "print"])
     sub.add_parser("worker").add_argument("task_id")
     a = p.parse_args(argv)
 
@@ -100,10 +112,21 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "worker":
             return run_worker(a.task_id)
         store = Store()
+        if a.cmd in (None, "menu", "use", "settings"):
+            from . import menu
+            if a.cmd in ("use", "settings"):
+                asked = {"default": a.account} if a.cmd == "use" else {k: getattr(a, k) for k in ("default", "where", "rotate", "model")} | {k: None if getattr(a, k) is None else getattr(a, k) == "on" for k in ("free", "together")}
+                api.settings(store, **asked)
+            elif menu.interactive():
+                menu.open_menu(store)
+            elif a.cmd is None:
+                p.print_help()
+            menu.print_overview(store)
+            return 0
         if a.cmd == "dispatch":
             raw = sys.stdin.buffer.read().decode("utf-8-sig") if a.brief == "-" else Path(a.brief).read_text("utf-8-sig")
             out = api.dispatch(store, dir=str(Path(a.dir).expanduser().absolute()), brief=parse_brief(raw), files=a.file, allow=a.allow, checks=a.check, surface=a.surface,
-                               mode=a.mode, timeout_min=a.timeout, apply=not a.no_apply)
+                               title=a.title, mode=a.mode, model=a.model, timeout_min=a.timeout, apply=not a.no_apply)
         elif a.cmd == "followup":
             text = Path(a.text[1:]).read_text("utf-8-sig") if a.text.startswith("@") else a.text
             out = api.followup(store, a.task_id, text, files=a.file, checks=a.check)

@@ -25,7 +25,10 @@ static class UiaBridge
 
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr d);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -91,7 +94,8 @@ static class UiaBridge
             UIA_PropertyIds.UIA_BoundingRectanglePropertyId, UIA_PropertyIds.UIA_ValueValuePropertyId,
             UIA_PropertyIds.UIA_ToggleToggleStatePropertyId, UIA_PropertyIds.UIA_ExpandCollapseExpandCollapseStatePropertyId,
             UIA_PropertyIds.UIA_IsInvokePatternAvailablePropertyId, UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId,
-            UIA_PropertyIds.UIA_HelpTextPropertyId, UIA_PropertyIds.UIA_FullDescriptionPropertyId })
+            UIA_PropertyIds.UIA_HelpTextPropertyId, UIA_PropertyIds.UIA_FullDescriptionPropertyId,
+            UIA_PropertyIds.UIA_ScrollVerticallyScrollablePropertyId, UIA_PropertyIds.UIA_ScrollVerticalScrollPercentPropertyId })
             cache.AddProperty(p);
 
         string line;
@@ -131,6 +135,25 @@ static class UiaBridge
             case "select": ((IUIAutomationSelectionItemPattern)Pattern(r, UIA_PatternIds.UIA_SelectionItemPatternId)).Select(); return Ok();
             case "expand": ((IUIAutomationExpandCollapsePattern)Pattern(r, UIA_PatternIds.UIA_ExpandCollapsePatternId)).Expand(); return Ok();
             case "collapse": ((IUIAutomationExpandCollapsePattern)Pattern(r, UIA_PatternIds.UIA_ExpandCollapsePatternId)).Collapse(); return Ok();
+            case "scroll":
+                {
+                    var sp = (IUIAutomationScrollPattern)Pattern(r, UIA_PatternIds.UIA_ScrollPatternId);
+                    string dir = Str(r, "direction", "down").ToLowerInvariant();
+                    if (dir != "top" && dir != "bottom" && dir != "up" && dir != "down")
+                        throw new ArgumentException("unknown direction: " + dir);
+                    if (sp.CurrentVerticallyScrollable == 0)
+                        return new Dictionary<string, object> { { "percent", -1.0 }, { "scrollable", false } };
+                    if (dir == "top") sp.SetScrollPercent(-1.0, 0.0);
+                    else if (dir == "bottom") sp.SetScrollPercent(-1.0, 100.0);
+                    else if (dir == "up") sp.Scroll(ScrollAmount.ScrollAmount_NoAmount, ScrollAmount.ScrollAmount_LargeDecrement);
+                    else sp.Scroll(ScrollAmount.ScrollAmount_NoAmount, ScrollAmount.ScrollAmount_LargeIncrement);
+                    double pct = sp.CurrentVerticalScrollPercent;
+                    double safePct = double.IsNaN(pct) || double.IsInfinity(pct) ? -1.0 : Math.Round(pct, 2);
+                    return new Dictionary<string, object> {
+                        { "percent", safePct },
+                        { "scrollable", sp.CurrentVerticallyScrollable != 0 } };
+                }
+            case "reveal": ((IUIAutomationScrollItemPattern)Pattern(r, UIA_PatternIds.UIA_ScrollItemPatternId)).ScrollIntoView(); return Ok();
             case "set_value": ((IUIAutomationValuePattern)Pattern(r, UIA_PatternIds.UIA_ValuePatternId)).SetValue(Str(r, "text", "")); return Ok();
             case "get_value":
                 return new Dictionary<string, object> { { "value", ((IUIAutomationValuePattern)Pattern(r, UIA_PatternIds.UIA_ValuePatternId)).CurrentValue ?? "" } };
@@ -198,7 +221,16 @@ static class UiaBridge
         uint pid; GetWindowThreadProcessId(h, out pid);
         var li = new LASTINPUT { Size = 8 };
         GetLastInputInfo(ref li);
-        return new Dictionary<string, object> { { "hwnd", h.ToInt64() }, { "pid", (long)pid }, { "idle_ms", (long)unchecked((uint)Environment.TickCount - li.Time) } };
+        return new Dictionary<string, object> { { "hwnd", h.ToInt64() }, { "pid", (long)pid }, { "locked", Locked() }, { "idle_ms", (long)unchecked((uint)Environment.TickCount - li.Time) } };
+    }
+
+    /// <summary>Is the lock screen up? Then browsers paint nothing, and a page that was just opened stays empty.</summary>
+    static bool Locked()
+    {
+        IntPtr d = OpenInputDesktop(0, false, 0x1); // DESKTOP_READOBJECTS; refused while the secure desktop is shown
+        if (d == IntPtr.Zero) return true;
+        CloseDesktop(d);
+        return false;
     }
 
     /// <summary>True when some part of the window is on screen and not covered by another window.</summary>
@@ -231,7 +263,7 @@ static class UiaBridge
             RECT rc; GetWindowRect(h, out rc);
             list.Add(new Dictionary<string, object> {
                 { "hwnd", h.ToInt64() }, { "pid", (long)pid }, { "title", title.ToString() }, { "class", cls.ToString() },
-                { "aumid", AppId(h) }, { "minimized", IsIconic(h) }, { "cloaked", cloaked }, { "w", rc.R - rc.L }, { "h", rc.B - rc.T } });
+                { "aumid", AppId(h) }, { "minimized", IsIconic(h) }, { "cloaked", cloaked }, { "hung", IsHungAppWindow(h) }, { "w", rc.R - rc.L }, { "h", rc.B - rc.T } });
             return true;
         }, IntPtr.Zero);
         return new Dictionary<string, object> { { "windows", list }, { "running", pids.Count > 0 } };
@@ -331,6 +363,13 @@ static class UiaBridge
             if (x is int && (int)x != 3) o["expand"] = (int)x;
             object s = Prop(el, UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId);
             if (s is bool) o["selected"] = (bool)s;
+            object vs = Prop(el, UIA_PropertyIds.UIA_ScrollVerticallyScrollablePropertyId);
+            if (vs is bool && (bool)vs)
+            {
+                o["scrollable"] = true;
+                object pct = Prop(el, UIA_PropertyIds.UIA_ScrollVerticalScrollPercentPropertyId);
+                if (pct is double && !double.IsInfinity((double)pct) && (double)pct >= 0.0) o["scroll_pct"] = Math.Round((double)pct, 2);
+            }
             var rc = el.CachedBoundingRectangle;
             o["rect"] = new[] { rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top };
             items.Add(o);

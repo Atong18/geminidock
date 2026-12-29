@@ -18,6 +18,7 @@ CREATE_NO_WINDOW = 0x08000000
 
 class BridgeError(WindowUnavailable):
     code = "bridge_error"
+    index: int | None = None  # the element it was about, by its number in the last snapshot
 
 
 class BridgeDead(BridgeError):
@@ -63,7 +64,9 @@ class Bridge:
         finally:
             watchdog.cancel()
         if not reply.get("ok"):
-            raise BridgeError(f"{cmd}: {reply.get('error', 'failed')}")
+            failed = BridgeError(f"{cmd}: {reply.get('error', 'failed')}")
+            failed.index = args.get("i")
+            raise failed
         return reply
 
     def close(self) -> None:

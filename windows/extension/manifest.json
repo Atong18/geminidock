@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "GeminiDock Helper",
+  "version": "1.1.0",
+  "description": "Lets GeminiDock on this computer fill the message box of the new Gemini page. No network access, no permissions, nothing is stored.",
+  "content_scripts": [{ "matches": ["https://gemini.google.com/*"], "js": ["helper.js"], "run_at": "document_idle" }]
+}

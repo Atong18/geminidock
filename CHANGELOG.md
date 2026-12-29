@@ -2,6 +2,90 @@
 
 本项目所有重要变更均记录于此。
 
+### 修复：发布前复核（2026-12-28 23:30）
+原因：推送前完整审查本批改动，发现几处会误判或泄露的地方。
+- **报错不带隐私内容**（`gemini.py`）：点击失败时附带的控件名只限普通按钮，不含对话标题和账号邮箱。
+- **刷新后不误判丢失**（`engine.py`）：只有 Gemini 打开了别的页面，或对话里确实没有那条消息，才重发；页面只是没加载出内容时继续等，免得同一件活做两遍。重发后重新计时。
+- **不关有附件的窗口**（`gemini.py`）：用户放了附件还没打字的窗口也算在用。
+- **自动改名只在新界面做**（`gemini.py`），残留弹窗的处理不再多读一次页面。
+- **取消后清理留底**（`api.py`），提示语跟上新菜单的名称（`accounts.py`、`README.md`）。
+- **测试数据**：邮箱、对话编号和任务编号全部换成虚构的。
+
+### 新增：任务有名字，会话按它命名（2026-12-28 20:15）
+原因：Gemini 自己起的会话名很笼统（如「代码修复报告」），用户分不清哪条对话是哪件活。
+- **任务名**（`protocol.py`、`api.py`、`mcp.py`、`cli.py`、`engine.py`）：`dispatch` 新增 `title`（命令行 `--title`），不填取目标的第一句；消息以任务名开头，`status` 等结果里也带上。
+- **自动改名**（`gemini.py`、`page.py`）：新界面上第一次答完后，通过对话菜单里的「Rename」改成任务名，只改一次；改名失败不影响任务，弹窗残留会在下次先关掉。
+- **认得直接打开的对话窗口**（`gemini.py`）：Chrome 给这种窗口的标识里是对话编号的结尾，原来认不出，会白等 40 秒并留下空窗，导致关掉窗口后的追问和自动刷新在真机上失败。
+- **套话式拒绝**（`engine.py`）：Gemini 偶尔只回「我只是一个语言模型……」。现在马上说明这是改代码的活、请它重做，最多两次，仍不行才报失败。
+- **只按完整名称认发送键**（`page.py`）：新界面原来把名字以「Send」开头的按钮都当发送键。首页的推荐提示也可能这样开头（如「Send me a weekly digest」），实测点到过一次，启动的是那条提示而不是任务。停止键和关联文件夹的菜单也改成只认完整名称；模拟页面加入了会误导的推荐提示。
+- **点击失败时写明是哪个按钮**（`bridge.py`、`gemini.py`）。
+- **测试**：新增 3 项，共 172 项。
+
+### 优化：设置菜单看得出当前值和可选项（2026-12-28 19:35）
+原因：用户看菜单时分不清那行字是说明还是可选项，也看不出现在是网页还是应用。
+- **主菜单**（`windows/gdock/menu.py`）：每行列出全部选项，方括号和高亮标出当前值，左右键直接切换；最上面一行写明能不能用、下一件活用哪个账号、在网页还是桌面应用。窗口太窄放不下时写明还有几个可选。
+- **`geminidock settings`**：改成同样的写法，后面列出「还可以选」。
+
+### 新增：新界面用附件发送，断流时自动刷新重发（2026-12-28 19:20）
+原因：桌面端由用户自己用，geminidock 要在另一个账号的独立窗口里跑；把任务书和文件整段贴进输入框也太长。实跑时又遇到消息发出后一直「Thinking…」、服务端却没有这条对话。
+- **一句话加附件**（`windows/extension/helper.js` 1.1.0、`gemini.py`、`page.py`、`protocol.py`）：新界面上超过 400 字的消息改成一个 `.md` 附件，输入框里只留一句中文；等附件上传完才发送。上次中断残留的附件会先移除，用户自己放的附件不动，等用户处理。
+- **没有动静就刷新**（`engine.py`）：三分钟页面没有变化就重新打开对话；对话还在就继续等，不在就说明消息没送到，重发一次，再丢就报失败。
+- **实测**：真实账号上从派发到验收 25 秒完成，同一条对话里追问也通过。
+- **测试**：新增 3 项，共 169 项。
+
+### 新增：桌面端直接在关联的文件夹里干活，消息只有一句话（2026-12-28 18:35）
+原因：把任务书、文件和一套英文格式说明整段贴进输入框，又长又难读。桌面端已经能关联本地文件夹，做法参照源项目：任务书和结果都走文件，消息只说去哪里看。
+- **文件夹模式**（新增 `windows/gdock/folders.py`，`engine.py`、`gemini.py`、`page.py`、`protocol.py`、`api.py`）：派到桌面端时切到任务模式、选好项目文件夹，只发一句话让 Gemini 去读 `brief.md`；返工、追问和报告也都是文件。用桌面端自己的记录判断文件夹有没有关联、对话有没有挂上。没关联时停下来提示用户添加，程序不替用户授权。
+- **改动对比和撤销**（`workspace.py`）：每次发消息前在项目外留底，完成、失败或取消时对比出改动，照样生成补丁、可以 `revert`。允许范围外的变化只列出，不动。
+- **开场白**（`protocol.py`）：网页端仍要把文件放进消息，开头改成「任务 编号：帮我改一下这个项目……」，结尾的完成标记同样改成中文；旧格式仍能识别。
+- **默认账号认账号不认窗口**（`accounts.py`）：用户自己在桌面端用一个账号，geminidock 只用另一个。原来默认账号选的是某个窗口，那个窗口换了登录账号会跟着换；现在记住账号本身，换了人就不再使用。
+- **测试**：新增 9 项，共 166 项。
+
+### 新增：PowerShell 设置菜单、默认账号与轮换；修复没有回应时停住（2026-12-28 18:25）
+原因：用户要在 PowerShell 里用类似 `/geminidock` 的命令选账号、选网页端或桌面应用、设轮换方式。解锁后的实机验证又发现几处会让任务停住的问题，一并修复。
+- **设置菜单**（新增 `windows/gdock/menu.py`，`cli.py`、`setup.py`）：`geminidock` 或 `/geminidock` 打开菜单，可选默认账号、网页还是应用、轮换方式、模型、是否用免费账号，可开关账号、重新扫描；选了还不能用的账号会带着装扩展或重新检查。`setup powershell` 把命令写进两个版本 PowerShell 的 `profile.ps1`（先备份，重复运行只更新自己那一段）。另有 `use`、`settings` 两条命令。
+- **设置接入分配**（`accounts.py`、`store.py`、`api.py`、`mcp.py`）：设置存在 `state.db`，命令行、菜单、MCP 新工具 `settings` 走同一处校验；轮流时选最久没用的账号；默认模型对没有指定模型的任务生效。邮箱只在用户自己的终端里完整显示。
+- **没有回应时自己处理**（`engine.py`、`gemini.py`、`errors.py`）：实测旧窗口发出消息后 6 分钟没有任何回应，原来核对三次就停下来等人；现在换新窗口重发。Gemini 只回一句「出错了」时，原来反复催；现在重做一次，还不行就报失败并说明原因，账号休息一小时，不把同一条消息拿到别的账号去试。
+- **默认一次只用一个账号**（`store.py`、`accounts.py`、`menu.py`、`mcp.py`）：源项目只用一个账号，并写明「请勿多开账号刷量」；Google 官方支持也说同一台电脑同时用多个账号和多号轮换无法区分。新增设置「同时用几个」（`--together`），默认关闭，别的任务排队。
+- **认出新样式的升级弹窗**（`gemini.py`）：选 Carbon 后弹出的「解锁 Carbon」盖住整页，原来报 `pattern not supported` 并把账号误记为故障；现在点「以后再说」并改用下一个模型。
+- **付费账号不再误读成免费**（`page.py`、`gemini.py`、`accounts.py`）：刚解锁时页面没画全，Ultra 被记成 Free。现在要看到「升级」按钮才算免费，否则保留原来的套餐。
+- **新输入框清不空**（`gemini.py`、`extension/helper.js`）：往空文本框写空内容不会触发事件，改用空白表示清空。
+- **测试**：新增 15 项，共 157 项；测试一律禁止接触真实桌面（原有一项在电脑没锁屏时会操作真的 Gemini 窗口）。
+
+### 修复：换账号后停用、窗口假死，支持新网页界面（2026-12-28 11:10）
+原因：用户反馈登录一个账号后工具就瘫痪，自己打开的账号窗口假死。在真实账号上复现后确认是五个独立问题。
+- **换账号不再停用入口**（`windows/gdock/accounts.py`）：桌面端换成另一个 Ultra 账号后，因为和扫描时不同就一直不用，要手动重扫。现在换成扫描过的账号直接接着用；从没扫描过的、或在别处被停用的账号仍要重新扫描。套餐按 Google 账号记，以最近一次看到的为准（`web:Default` 一直按两周前的「免费」处理）；换了账号会清掉上一个账号的锁定模型。
+- **让开用户正在用的窗口**（`accounts.py`、`windows/gdock/engine.py`）：原来会一直等用户切走。现在还没发出的任务转给别的账号，3 分钟内新任务也避开；同一个账号优先用浏览器独立窗口，不动桌面端。
+- **锁屏时暂停**（`windows/uia_bridge.cs`、`windows/gdock/gemini.py`、`engine.py`、`errors.py`、`api.py`）：锁屏后浏览器停止绘制，新开的页面一直是空的，原来会反复重试、判任务失败并把好账号记成不可用。现在识别锁屏，暂停且不计时，解锁后继续。
+- **没用的窗口自己关掉**（`gemini.py`、`engine.py`、`accounts.py`）：任务转走、没发出就结束、`check` 看完之后，关掉自己打开的窗口；用户正在用或写了草稿的不动。Windows 判定无响应的窗口关掉重开。读取失败时最多重试约 25 秒（原来可能近 3 分钟）。
+- **支持新网页界面**（`windows/extension/`、`windows/gdock/page.py`、`gemini.py`）：部分账号的新界面用 Lexical 输入框，会撤销后台填入的内容；操作结果还要等下一个动作才显示，等多久都没用。新增一个不联网、无权限的小扩展负责填写；每次读取前补一个无副作用的动作让结果显示出来；识别新界面的对话、代码块、模型菜单和任务切换。填完逐行核对，换行丢失就不发送。
+- **给主 Agent 的说明**（`windows/gdock/mcp.py`）：账号问题先自己处理（重扫、换可用账号并事后说明），不停下来让用户挑。
+- **测试**：新增 9 项，包括按实际结构模拟的新界面完整流程；断言里写死的「桌面端排第一」按新规则更新。
+
+### 修复（第二轮复核）：直链重开防弹窗风暴与非 Gemini 标题关窗、无限滚动翻页、弹窗与新桌面端套餐解析（2026-12-25 09:45）
+原因：复核上一轮改动并对照真实只读 UIA 快照，发现 7 处真实缺陷：对话已删跳转 `/app` 时 `_reopen_conversation()` 无冷却导致 `Worker._run()` 每 35 秒重复弹窗开闭 Chrome；新建窗口卡在 `about:blank` 或错误页时 `close_window()` 因标题不含 `"gemini"` 返回 `False` 导致窗口泄漏且 `store` 与 `ui.hwnd` 脱钩；用户在新建窗口中占用或写草稿时仍被强行切回 `old_hwnd`；`_scroll_sidebar()` 依据滚动瞬间同步返回的 `percent>=99.9` 提前终止而漏掉无限滚动懒加载批次；`page.py` 存在零宽/零高矩形漏入弹窗、大段 `text.upsell-*` 进入 `upsell_rects`、前置普通弹窗的 `decline` 被后置升级弹窗覆盖、`WELCOME` 跨弹窗误匹配，且新桌面端 `button.account-switcher-trigger` 未提取套餐导致 `plan=""`；`_close_model_menu()` 未处理仅剩 `thinking_options` 的子菜单；`send()` 非中断路径 `drop_draft` 异常可能掩盖主异常；`_wait()` 仍可能在首轮 `ready()` 后因提示闪回重复调用 `ready()`；`uia_bridge.cs` 的 `scroll` 在不可滚动容器上直接抛异常且未过滤 `NaN`/`Infinity`。
+- **直链重开与关窗状态一致**（`windows/gdock/gemini.py`）：`Driver._maybe_reopen()` 缓存跳转失败（持续屏蔽直至对话在页面或侧边栏可见）与加载超时（120s 冷却），避免重复弹 Chrome 窗口；`_reopen_conversation()` 持续跳转超过 5 秒提前退出，直接关闭本会话新建且无人使用、无草稿的失败窗口（不再要求标题含 `"gemini"`），关窗失败或用户占用/有草稿时保持 `ui.hwnd` 与 `store` 指向同一窗口。
+- **侧边栏滚动、菜单收起与草稿保护**（`windows/gdock/gemini.py`、`windows/uia_bridge.cs`、`windows/bin/uia-bridge.exe`）：`uia_bridge.cs` 校验滚动方向后对不可滚动元素直接返回 `scrollable=false`，并过滤 `NaN`/`Infinity` 与统一两位小数（已通过 `windows/build.ps1` 重编译）；`_scroll_sidebar()` 优先使用等待后刷新的 `sidebar_scroll_pct` 并在新增对话时继续翻页；`_close_model_menu()` 同时检查并等待 `thinking_options` 关闭；提取 `_safe_drop_draft()` 覆盖 `send()` 全部清理分支，屏蔽非 `BridgeDead` 的 `BridgeError`。
+- **弹窗边界、滚动器优先级与新布局套餐**（`windows/gdock/page.py`）：`_in_rect()` 与 `_in_any_rect()` 拒绝零宽或零高退化矩形；排除 `text` 类型进入 `upsell_rects`；不让升级弹窗按钮覆盖已有非升级 `decline`；按每个弹窗根节点重置 `dialog_head` 以限定 `WELCOME` 匹配范围；`_pick_sidebar_scroller()` 在 `in_sidebar` 与 `by_conv` 中均优先选择 `infinite-scroller`/`history`/`conversation`；对 `button.account-switcher-trigger` 中含 `Ultra`/`Pro`/`Plus`/`Free` 的尾部文案解析 `page.plan`；校验 `scroll_pct` 为有限数值。
+- **等待循环单次 `ready()`**（`windows/gdock/engine.py`）：`_wait()` 监听并处理 `decline`，记录 `checked_ready` 避免同次 `_wait()` 内对反复出现的 `upsell`/`decline` 二次调用 `ui.ready()`。
+- **测试**（`windows/tests/test_gdock.py`）：补充上述所有缺陷的回归测试。
+
+### 修复（第二轮）：重开窗口保留对话 ID、侧边栏滚动、弹窗边界与发送中断顺序（2026-12-25 09:32）
+原因：结合 `state.db` 中两个失败任务的完整事件、运行中 Gemini 桌面端的只读 UIA 快照及代码审查，确认仍存在四类问题：网页端重开窗口固定打开 `/app` 丢失 `conv_id` 且缺少侧边栏滚动与直链恢复；`send()` 在弹窗中断时先 `drop_draft` 再 `ready()` 且 `in_use()` 未清理时仍报「已清理提示」；`page.py` 存在小尺寸 `"upsell"` 子元素吞掉整框、多弹窗中第二个无矩形弹窗被忽略及可滚动弹窗溢出内容被裁切；`_open_sidebar()` 误重复点击、`_wait()` 重复 `ready()` 与切离对话无限空转、`use_model()` 对裸模型名早退未检查思考等级。
+- **重开保留 `conv_id`、侧边栏滚动与网页直链恢复**（`windows/uia_bridge.cs`、`windows/bin/uia-bridge.exe`、`windows/gdock/page.py`、`windows/gdock/gemini.py`、`windows/gdock/engine.py`）：`uia_bridge.cs` 缓存垂直滚动属性并新增 `scroll`（`top`/`bottom`/`up`/`down`）命令，已用 `windows/build.ps1` 重新编译 `uia-bridge.exe`；`page.py` 识别 `sidebar_open` 与 `sidebar_scroller`（排除 `top-action-list`、`cdk-visually-hidden` 及非容器/过小元素，并实测验证跳过桌面端 2×2 隐藏标题）；`Driver.session()` 与 `_open_window()` 接受目标 `conv_id`，网页端启动/重开直接打开 `https://gemini.google.com/app/<conv_id>`，`_send()`、`_wait()`、`_stop_generation()` 均透传 `conv_id`；`open_conversation()` 在侧边栏未找到目标时先滚动再于 `web:*` 通过直链重开恢复（失败时关闭新建空白窗口并还原旧 `hwnd`，`find_round()` 检索循环禁用直链重开）。
+- **`send()` 中断清理顺序与提示文案**（`windows/gdock/gemini.py`）：`interrupted=True` 时先执行 `self.ready()` 再基于最新页面清理草稿（屏蔽非 `BridgeDead` 的 `drop_draft` 错误避免掩盖主异常或提前重置 bridge）；`ready()` 后仍存在提示时按 `in_use()` 分别抛出 `UserBusy` 或 `WindowUnavailable`，不再误报「已清理提示」。
+- **弹窗边界修复**（`windows/gdock/page.py`）：仅当弹窗根节点自身含 `"upsell"` 或独立容器尺寸 `>= 100x60` 时才记入 `upsell_rects`，不再把含小 `"upsell"` 子元素的普通弹窗整体吞并；`_in_any_rect()` 改为 `unbounded or any(...)`（同时过滤 `0x0` 隐藏元素，且 `upsell_unbounded` 不覆盖已识别的普通弹窗）；`_in_rect()` 保持水平包含、垂直改为相交以保留可滚动弹窗的溢出正文与按钮同时继续拒绝全屏背景。
+- **侧边栏、等待循环与裸模型名思考等级**（`windows/gdock/gemini.py`、`windows/gdock/engine.py`）：`_open_sidebar()` 在 `sidebar_open` 为真或 `no_expand` 已触发过一次 `invoke` 时不再重复点击（不依赖可能存在于折叠 DOM 中的 `plan`）；`_wait()` 在首轮 `ready()` 后立即检查未关闭的 `upsell`/`decline`（避免同次 `_wait()` 重复调用 `ready()`，未占用窗口时改为 `WindowUnavailable`），并对连续切离 `conv_id` 新增 `nav_away` 计数上限（5 次后抛出 `WindowUnavailable`）；`use_model()` 仅在按钮已含最高思考等级后缀时早退，裸模型名（如桌面端实测 `Carbon`）会打开一次菜单核对并切到最高可用思考等级（无思考等级子菜单则正常关闭返回）。
+- **测试**（`windows/tests/test_gdock.py`）：补充上述修复与边界条件的回归测试。
+
+### 修复与升级：减少卡住、瞎等待与发送失败，支持按任务指定模型和 Helium（2026-12-25 09:20）
+原因：排查本机历史任务日志（`state.db`）发现三类实际故障：大任务书填入后 1 秒内因部分草稿提前退出误报截断；点击发送后弹出任务模式同意框或升级提示时仍盲等 25 秒；侧边栏打开/恢复对话时重复点击开关并把弹窗范围漏到整页，以及 `use_model` 在全部候选模型已锁定时静默跳过切模型、英语界面 `Choose model` 后缀与 `Helium`（`氦`）无法识别。二次审查补充修复了多弹窗与 `upsell` 按钮误伤任务同意框、大小写/中文别名绕过 `locked` 过滤、`GEMINIDOCK_MODELS` 为空时误停用健康账号、`_wait()` 遇不可关闭 `upsell` 空转、`send()` 弹窗期间误点发送与吞掉原因、`start_conversation()` 过期索引与空白页误开侧边栏，以及 `find_round()` 吞掉 `BridgeDead` 等问题。
+- **发送与等待不再瞎等**（`windows/gdock/gemini.py`、`windows/gdock/engine.py`）：`send()` 填表等待完整内容或异常状态出现（忽略 `\u200b`/`\ufeff` 零宽字符），填表期间遇弹窗先撤回草稿并交给 `ready()` 处理而不再盲点发送；点击发送后与等待对话 ID 期间遇到 `dialog`/`consent`/`signed_out`/`upsell` 立即退出并带上提示原因，不再干等 25/45 秒；`_wait()` 处理 `upsell`/`consent`/`decline` 并接回 `ui.ready()` 结果，用户占用窗口导致 `upsell` 无法关闭时改为抛出 `UserBusy` 避免空转，切走对话时退避返回，缺少目标轮次时写明是否仍在输入框以及可见轮次与生成状态；`_send()` 与 `_wait()` 将窗口锁等待收紧为 30 秒，并将 `sleep` 移出窗口锁；`Ui.read()` 重试退避并尊重截止时间。
+- **侧边栏与弹窗隔离**（`windows/gdock/page.py`、`windows/gdock/gemini.py`）：支持多个 `mat-mdc-dialog-container` / `mdc-dialog__surface` 矩形边界（忽略 `mat-mdc-dialog-title` 等子容器避免误缩边界，拒绝 `0x0` 隐藏元素漏进弹窗，无有效矩形时保持兼容）；仅非按钮的 `upsell` 容器才标记升级弹窗，存在任务模式同意框时优先保留同意框并清空 `upsell`/`decline`，独立非升级弹窗文本也不再被升级提示清空；`ready()` 等待淡出的 `upsell`/`decline` 真正消失，并允许正在生成的对话无输入框时通过；`_open_sidebar()` 在侧边栏已显示对话列表或套餐信息时不再反复切换开关，遇非模式错误不再误退回 `invoke` 且记住不支持 `expand`；`open_conversation()` 支持等待途中直接进入目标对话、在窄窗切入后收起抽屉并在找不到时报告当前 URL 与可见条数；`start_conversation()` 空白页 `chat` 模式不再误找「发起新对话」，等待新对话与模式切换时提前响应弹窗，且超时后用 `self.read()` 刷新避免复用过期索引；`find_round()` 优先检查已选中的对话（参考上游 PR #25），单个对话 `WindowUnavailable` 不中断检索但立即透传 `BridgeDead`（仍绝不返回空串冒险重发）。
+- **模型识别与按任务指定 `model`**（`windows/gdock/page.py`、`windows/gdock/gemini.py`、`windows/gdock/accounts.py`、`windows/gdock/store.py`、`windows/gdock/api.py`、`windows/gdock/mcp.py`、`windows/gdock/cli.py`）：新增 `Helium`/`氦` 识别；兼容 `Choose model` / `Select model` / `选择模式` 等后缀及 `(High)` / `（高）` / `Max` 等思考等级写法（参考上游 PR #23）；选模型按「精确名 -> 去思考等级精确名 -> 包含」匹配，单选控件不支持 `invoke` 时回退 `select`（`BridgeDead` 不重试），思考等级优先选最高可用项；`dispatch`（API / MCP / CLI `--model`）支持按任务指定模型或逗号分隔备选顺序并按规范化键去重，新建与追问共用该模型列表（参考上游 PR #24）；锁定模型对比统一按大小写与中英文别名规范化，避免 `carbon`/`碳` 重复触发升级弹窗；当目标模型全部已锁定时改为抛出 `NoModel` 而非静默用默认模型发送；单任务指定的高档模型锁定以及 `GEMINIDOCK_MODELS` 为空时不再把健康账号全局停用，也不再用空模型名覆盖已记录模型。
+- **MCP 空参数兼容**（`windows/gdock/mcp.py`）：`tools/call` 中 `arguments: null` 视作 `{}`，避免返回 `-32602`。
+- **测试**（`windows/tests/test_gdock.py`）：补充以上修复、边界条件与新特性的回归测试，并修正 `test_send_breaks_immediately_when_dialog_appears_after_click` 使其在点击发送后注入弹窗。
+
 ## [Windows 0.1.0] - 2026-12-12
 
 ### 新增
