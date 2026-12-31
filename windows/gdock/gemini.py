@@ -340,9 +340,8 @@ class Driver:
             return
         with contextlib.suppress(GdockError), self.session(lock_timeout=30) as ui:
             page = ui.read()
-            if stop and page.stop is not None and not page.foreign_turn_last and not ui.in_use():
-                self.bridge.call("invoke", i=page.stop)
-                ui.until(lambda p: not p.generating, 5)
+            if stop and page.stop is not None and not page.conv_id and not page.foreign_turn_last and not ui.in_use():  # with an id it is another task's
+                ui.stop(page.conv_id)
             ui.start_conversation("chat")
 
     def signed_in(self) -> str:
@@ -566,10 +565,13 @@ class Ui:
         """Wait for a loaded, signed-in page without a blocking dialog."""
         # A narrow browser window hides the account button inside a conversation, so turns also count as loaded.
         loaded = lambda p: p.dialog or p.signed_out or p.unsupported or (p.generating and p.conv_id) or (p.editor is not None and (p.account or p.turns or p.foreign_turn_last))  # noqa: E731
-        left_open = self.read().rename_cancel
-        if left_open is not None:  # by a run that was killed, and it hides everything else
+        page = self.read()
+        left_open = page.rename_cancel if page.rename_cancel is not None else page.stop_no
+        if left_open is not None:  # by a run that was killed or an older version, and it hides everything else
+            if page.stop_no is not None and self.in_use():
+                raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
             self.bridge.call("invoke", i=left_open)
-            self.until(lambda p: p.rename_cancel is None, 5)
+            self.until(lambda p: p.rename_cancel is None and p.stop_no is None, 5)
         page = self.until(lambda p: loaded(p) or (p.editor is None and (p.covered_by is not None or p.upsell is not None)), 45)
         if page is not None and page.unsupported:  # the extension adds its field a moment after the page
             page = self.until(lambda p: not p.unsupported, 5) or page
@@ -1119,8 +1121,15 @@ class Ui:
 
     def stop(self, conv_id: str) -> None:
         page = self.read()
-        if page.conv_id == conv_id and page.stop is not None:
-            self.bridge.call("invoke", i=page.stop)
+        if page.conv_id != conv_id or page.stop is None:
+            return
+        self.bridge.call("invoke", i=page.stop)
+        page = self.until(lambda p: p.stop_yes is not None or not p.generating, 5)
+        if page is None or page.stop_yes is None:  # the button may be gone a moment before the question is there
+            page = self.until(lambda p: p.stop_yes is not None, 1.5)
+        if page is not None and page.stop_yes is not None:  # the desktop app asks whether that is meant
+            self.bridge.call("invoke", i=page.stop_yes)
+            self.until(lambda p: p.stop_yes is None and not p.generating, 10)
 
 
 def _same_text(page: Page, text: str) -> bool:

@@ -19,7 +19,10 @@ Gemini 看不到你和用户的对话，所以 background / goal / scope / accep
 账号默认自动分配：先照用户自己的设置（默认账号、网页还是桌面应用、怎么轮换），再按套餐高低挑空闲的，会避开用户正在用的窗口。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
 账号的问题自己处理，不要停下来让用户挑：提示要重新扫描就调用 accounts(rescan=true) 再派；用户点名的账号用不了，而 accounts 里还有可用的，就不填 surface 直接派，事后说明换成了哪个、为什么。只有用户说过只能用那个账号，或者一个可用的都没有时才问。
 用户说以后默认用哪个账号、只用网页端、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
-有几件互不相关的活就分别 dispatch，它们会自己排队。error=no_answer 表示 Gemini 一直不回应或只说出错，把 result 里的说明告诉用户，不要马上重派，也不要点名别的账号再试。
+派之前先看能不能拆：活里有互不相关、各自又不小的几份（几篇文章、几个模块、几组资料、几个角度的审查），就一份派一个，每份是一条干净的对话，任务书只写这一份要用的，不要把整件活塞进一个任务。桌面端默认同时跑 3 个，多的自动排队。同一个项目里的几份要同时跑，每份都要填 allow 且互不重叠（只审查不改文件的填 apply=false），checks 也只查自己那份，否则会一个一个来。几份共用的东西（风格、接口、事实表）先定好写成文件，用 files 给每一份。
+不要拆的：小活、要改同一个文件的、后一步要用前一步结果的；后一种等前一个做完，用 followup 接着做，或者把结果文件交给下一个任务。拆开派的先全部 dispatch，再逐个 wait，都结束后你自己通读、统一、验收一遍。
+Gemini 在一个任务里也会自己开几个子 agent，但它们只能查资料、起草，写文件的还是那一条对话。所以查得多、写得少的活派一个任务就行；要写的东西多就拆成几个任务。
+error=no_answer 表示 Gemini 一直不回应或只说出错，把 result 里的说明告诉用户，不要马上重派，也不要点名别的账号再试。
 state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。"""
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -41,13 +44,13 @@ TOOLS = [
         "acceptance": {**_STR, "description": "验收标准：怎样算完成"},
         "constraints": {**_STR, "description": "其他约束：代码风格、兼容性等"},
         "files": {**_LIST, "description": "随任务附上的文件，相对路径或通配，如 src/parser.py、tests/**/*.py"},
-        "allow": {**_LIST, "description": "只允许写入这些路径或通配；不填则项目内都可以"},
+        "allow": {**_LIST, "description": "只允许写入这些路径或通配；不填则项目内都可以，但同一个项目的别的任务要等它做完。互不重叠的任务可以同时跑"},
         "checks": {**_LIST, "description": "写入改动后在项目目录运行的验收命令，如 python -m pytest -q tests/test_parser.py"},
         "surface": {**_STR, "description": "auto（默认，自动选套餐最高的空闲账号）、app（桌面端）、web（网页端）、web:<浏览器用户目录>（指定账号，如 web:Profile 2）"},
         "mode": {"type": "string", "enum": ["task", "chat"], "description": "task 为任务模式（默认，思考更久）；chat 为普通对话，适合小活"},
         "model": {**_STR, "description": "指定模型，如 Carbon、Neon、Helium、Hydrogen；可用逗号写备选顺序，如 Carbon,Neon。不填则用用户设置的（默认 Carbon,Neon）"},
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
-        "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间"},
+        "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间；一般不用传，高思考强度的任务常要 10～20 分钟。到时限时 Gemini 还在做会继续等，最多再等同样长的时间"},
     }, ("dir", "background", "goal", "scope", "acceptance")),
     _tool("wait", "等待任务结束，最多 timeout_sec 秒；还没结束就返回当前进度，再次调用即可。", {
         "task_id": _STR, "timeout_sec": {"type": "number", "description": "默认 45，最大 600"}}, ("task_id",)),
@@ -65,6 +68,7 @@ TOOLS = [
         "default": {**_STR, "description": "默认账号：邮箱或名字的一部分（如 anna）、app、web:Profile 2；auto 为不固定"},
         "where": {"type": "string", "enum": list(WHERE), "description": "；".join(f"{k} {v}" for k, v in WHERE.items())},
         "rotate": {"type": "string", "enum": list(ROTATE), "description": "；".join(f"{k} {v}" for k, v in ROTATE.items())},
+        "parallel": {"type": "integer", "minimum": 1, "maximum": 15, "description": "桌面端一个账号同时跑几个任务，默认 3，Google 的上限是 15"},
         "together": {"type": "boolean", "description": "几个账号能不能同时跑任务，默认 false：一次只用一个账号"},
         "model": {**_STR, "description": "默认模型，可用逗号写备选顺序，如 Carbon,Neon；auto 恢复原样"},
         "free": {"type": "boolean", "description": "是否使用免费账号"}}),
@@ -72,7 +76,7 @@ TOOLS = [
 ]
 
 
-_PYTHON_TYPES = {"string": str, "array": (list, str), "boolean": bool, "number": (int, float)}
+_PYTHON_TYPES = {"string": str, "array": (list, str), "boolean": bool, "number": (int, float), "integer": int}
 
 
 def check_arguments(name: str, a: dict) -> dict:

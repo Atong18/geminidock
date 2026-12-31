@@ -92,7 +92,13 @@ def folder_message(task_id: str, round_no: int, inside: str = "", file: str = ""
 def folder_file(body: str, round_no: int, apply: bool = True, files: list[str] | None = None, note: str = "") -> str:
     """The content of the brief, or of what comes after it, for a Gemini that works in the folder."""
     look = "## 相关文件\n" + "\n".join(f"- {f}" for f in files) + "\n\n" if files else ""
-    return body.strip() + "\n\n" + look + (note.strip() + "\n\n" if note else "") + delivery(round_no, apply)
+    return body.strip() + "\n\n" + look + (note.strip() + "\n\n" if note else "") + (SHARE if round_no == 1 else "") + delivery(round_no, apply)
+
+
+SHARE = """## 怎么分工
+这件活里有几部分互不相关、每部分又不小时（几篇文章、几个模块、几组资料），如果你能开子 agent，就同时开几个，一部分交给一个：只给它那一部分的要求和要看的文件，让它查资料、读代码、起草，把成稿交回来。子 agent 改不了本地文件，由你通读、统一、检查后写进去。活不大，或者前后相连，就自己从头做完。
+
+"""
 
 
 def copy_note(project: str, left: list[str]) -> str:

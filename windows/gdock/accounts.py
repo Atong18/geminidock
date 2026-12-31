@@ -13,7 +13,7 @@ import json
 import os
 import time
 
-from . import gemini
+from . import folders, gemini
 from .errors import AccountBlocked, BadRequest, GdockError, NoModel, NoTaskMode, ScreenLocked, UnsupportedLayout, WindowBusy
 from .store import NEEDS_HUMAN, RUNNING, Store
 
@@ -21,19 +21,27 @@ RETRY_AFTER = 3600.0  # an account that stopped working gets another try after t
 SCAN_LIFETIME = 900.0  # a scan cut into several calls counts as one for this long
 ALLOW_FREE = os.environ.get("GEMINIDOCK_ALLOW_FREE") == "1"  # free accounts, or ones whose plan was never seen
 SCAN_ONE = 25.0  # seconds for one account when the whole scan has a time limit
+PARALLEL = int(os.environ.get("GEMINIDOCK_PARALLEL") or 0)  # tasks at a time for one account; 0: as `slots` says
 YIELD_FOR = 180.0  # how long new tasks keep out of a window the person was seen using
 
 # What the person chose. `default` is a window and `account` who was signed in there at that time: it is the
 # account that counts, so its other windows do too, and the same window does not once someone else signs in.
-PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "models": [], "free": False}
+PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "parallel": 3, "models": [], "free": False}
 WHERE = {"auto": "网页优先，没有网页可用再用桌面应用", "app-first": "桌面应用优先，再用网页", "web": "只用网页", "app": "只用桌面应用"}
 ROTATE = {"first": "默认账号优先，用不了才换别的", "turns": "所有可用账号轮流（容易被 Google 当成多号刷量）", "only": "只用默认账号"}
+MOST_PARALLEL = 15  # Google lets one account have this many tasks at work, https://support.google.com/gemini/answer/17094507
 TOGETHER = {False: "一次只用一个账号，别的任务排队", True: "几个账号可以同时跑（容易被 Google 当成多号刷量）"}
 
 
 def rank(plan: str) -> int:
     plan = plan.casefold()
     return next((n for n, word in ((4, "ultra"), (3, "pro"), (2, "plus")) if word in plan), int(plan not in ("", "free")))
+
+
+def slots(prefs: dict, surface: str) -> int:
+    """How many tasks one account may have at work there. Those that edit a connected folder say in it when they are done;
+    any others would have to take turns in the window all the time."""
+    return max(1, PARALLEL or (prefs["parallel"] if surface == "app" and folders.available() else 1))
 
 
 def surfaces() -> list[str]:
@@ -176,8 +184,10 @@ def listing(store: Store) -> list[dict]:
 
 def next_up(store: Store, mode: str = "task") -> str:
     """The window a new task would go to now, or ''."""
-    choices, busy = view(store).choices(mode), _busy(store)
-    return max(choices, key=lambda s: (s not in busy, choices[s][0]), default="")
+    v, busy = view(store), _busy(store)
+    choices = v.choices(mode)
+    # As in Store.claim_slot: one with a free slot, the account at work if there may only be one, the highest score, the least busy.
+    return max(choices, key=lambda s: (busy.count(s) < slots(v.prefs, s), not v.prefs["together"] and s in busy, choices[s][0], -busy.count(s)), default="")
 
 
 def default_trouble(store: Store) -> str:
@@ -208,7 +218,10 @@ def set_prefs(store: Store, **changes) -> dict:
     for name, allowed in (("where", WHERE), ("rotate", ROTATE)):
         if name in changes and changes[name] not in allowed:
             raise BadRequest(f"{name} 只能是 {'、'.join(allowed)}，收到 {changes[name]!r}")
+    if "parallel" in changes and (type(changes["parallel"]) not in (int, float) or changes["parallel"] not in range(1, MOST_PARALLEL + 1)):
+        raise BadRequest(f"parallel 只能是 1 到 {MOST_PARALLEL} 的整数，收到 {changes['parallel']!r}")
     new = {**view(store).prefs, **changes}
+    new["parallel"] = int(new["parallel"])
     if new["default"] and new["default"] not in surfaces():
         if "default" in changes:
             raise BadRequest(f"没有这个账号：{new['default']}")

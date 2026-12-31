@@ -89,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--default", metavar="账号", help="默认账号：邮箱或名字的一部分、web:<浏览器用户目录>、app；auto 为不固定")
     se.add_argument("--where", choices=list(WHERE), help="；".join(f"{k} {v}" for k, v in WHERE.items()))
     se.add_argument("--rotate", choices=list(ROTATE), help="；".join(f"{k} {v}" for k, v in ROTATE.items()))
+    se.add_argument("--parallel", type=int, metavar="N", help="桌面端一个账号同时跑几个任务，1 到 15，默认 3")
     se.add_argument("--together", choices=["on", "off"], help="几个账号能不能同时跑任务，默认不能")
     se.add_argument("--model", help="默认模型，可用逗号写备选顺序；auto 恢复原样")
     se.add_argument("--free", choices=["on", "off"], help="是否使用免费账号")
@@ -121,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd in (None, "menu", "use", "settings"):
             from . import menu
             if a.cmd in ("use", "settings"):
-                asked = {"default": a.account} if a.cmd == "use" else {k: getattr(a, k) for k in ("default", "where", "rotate", "model")} | {k: None if getattr(a, k) is None else getattr(a, k) == "on" for k in ("free", "together")}
+                asked = {"default": a.account} if a.cmd == "use" else {k: getattr(a, k) for k in ("default", "where", "rotate", "model", "parallel")} | {k: None if getattr(a, k) is None else getattr(a, k) == "on" for k in ("free", "together")}
                 api.settings(store, **asked)
             elif menu.interactive():
                 menu.open_menu(store)

@@ -30,6 +30,10 @@ NOT_NOW = _names("Not now", "No thanks", "暂时不要", "以后再说", "不用
 DECLINE = _names("Not now", "No thanks", "Maybe later", "Skip", "暂时不要", "以后再说", "不用了", "稍后", "跳过", "暫時不要", "以後再說",
                  "不关联内容应用，直接使用", "Continue without connecting apps", "Use without connecting apps")
 RENAME_DIALOG = re.compile(r"^(?:Rename (?:this )?(?:chat|conversation)|重命名(?:此|这个)?(?:对话|会话|聊天)|重新命名)", re.I)
+# Seen on 29 December 2026 in the desktop app: stopping a task has to be confirmed, with "No" or "Yes, cancel".
+STOP_DIALOG = re.compile(r"^(?:Cancel|Stop) (?:the )?(?:response|generati)|^(?:要|是否)?(?:取消|停止)(?:生成)?(?:回答|回复|回覆|生成)", re.I)
+STOP_YES = re.compile(r"^(?:yes\b|是(?:$|[，,的]))", re.I)
+STOP_NO = _names("No", "否", "不", "不取消", "不停止")
 CONVERSATION_MENU = re.compile(r"^(?:Open menu for conversation actions|打开(?:对话|会话|聊天)操作菜单|開啟對話動作選單)", re.I)
 UPGRADE = re.compile(r"^(?:upgrade|升级|升級)", re.I)
 # The one-time consent before Task mode: only the person may agree to that.
@@ -92,6 +96,8 @@ class Page:
     unsupported: bool = False  # the new layout, whose input box ignores UI Automation, without our browser extension
     anchor: int | None = None  # new layout: a control that is on screen, see Ui.read
     rename_cancel: int | None = None  # the "Cancel" button of the dialog that renames a conversation
+    stop_yes: int | None = None  # the buttons of the question whether to really stop Gemini
+    stop_no: int | None = None
     takes_files: bool = False  # the extension is new enough to attach a file
     attached: dict[str, int] = field(default_factory=dict)  # files of ours in the input box -> the button that removes them
     foreign_file: bool = False  # the person put a file there
@@ -328,6 +334,11 @@ def read_page(items: list[dict]) -> Page:
                 non_upsell_dialog.append(text)
             if kind == "button":
                 page.consent_buttons.append((i, text))
+                if STOP_DIALOG.match(dialog_head):
+                    if STOP_YES.match(text):
+                        page.stop_yes = i
+                    elif label in STOP_NO:
+                        page.stop_no = i
             if kind == "button" and (label in DECLINE or (label in _names("Close", "关闭", "關閉") and WELCOME.match(dialog_head))):
                 if page.decline is None or decline_in_upsell or not in_upsell_here:
                     page.decline = i

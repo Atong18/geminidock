@@ -100,8 +100,10 @@ def fields(store: Store) -> list[Field]:
             ("where", "运行位置", [("web", "仅网页", "在浏览器独立窗口运行，不占用桌面端"), ("app", "仅桌面端", "使用 Gemini 桌面端当前登录的账号"),
                                ("auto", "网页优先", "优先用浏览器窗口，不可用时换桌面端"), ("app-first", "桌面优先", "优先用桌面端，不可用时换浏览器窗口")], p["where"]),
             ("rotate", "账号切换", rotate, p["rotate"]),
-            ("together", "并发策略", [(False, "单号串行", "同一时间只跑一个账号，其余任务排队"),
+            ("together", "并发策略", [(False, "单号运行", "同一时间只用一个账号，要用别的账号的任务排队"),
                                   (True, "多号并行", "多个账号同时跑不同任务（易触发平台多号风控）")], p["together"]),
+            ("parallel", "同时任务", [(n, f"{n} 个", "桌面端一次只跑一个任务，其余排队" if n == 1 else f"桌面端同一账号最多同时跑 {n} 个任务（官方上限 {accounts.MOST_PARALLEL} 个）")
+                                  for n in sorted({1, 2, 3, 5, 8, p["parallel"]})], p["parallel"]),
             ("models", "默认模型", models, now),
             ("free", "免费账号", free[1:] if accounts.ALLOW_FREE else free, accounts.view(store).free())):
         out.append(Field(name, label, choices, next((n for n, c in enumerate(choices) if c[0] == value), 0)))

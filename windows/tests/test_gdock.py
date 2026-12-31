@@ -808,6 +808,31 @@ class EngineTests(TaskCase):
         self.assertTrue(self.store.take_lease(ids[0], "A2"))
         self.assertIn("同一个目录", self.store.claim_slot(ids[0], "A2", 2))
 
+    def test_who_may_work_in_one_project_at_the_same_time(self):
+        t = lambda allow, d="C:/p", **o: {"dir": d, "options": {"allow": allow, **o}}  # noqa: E731
+        for a, b, clashes in ((["p01/**"], ["p02/**"], False), (["p1"], ["p10/x.md"], False), (["p1"], ["P1/x.md"], True), (["p1/"], ["./p1/**"], True), (["a.py"], ["A.py"], True),
+                              (["p0*/a.md"], ["p02/**"], True), (["**/a.md"], ["p02/b.md"], True), (["src/a.py", "b.py"], ["src/c.py", "d.py"], False), ([], ["a.py"], True), (["."], ["a.py"], True)):
+            with self.subTest(a=a, b=b):
+                self.assertEqual([store.clash(t(a), t(b)), store.clash(t(b), t(a))], [clashes] * 2)
+        self.assertFalse(store.clash(t([], apply=False), t([], apply=False)))  # nobody writes
+        self.assertTrue(store.clash(t([], apply=False), t(["a.py"])))
+        self.assertEqual([store.clash(t(["sub/**"]), t([a], "C:/p/sub")) for a in ("a.py",)], [True])
+        self.assertFalse(store.clash(t(["a.py"]), t(["a.py"], "C:/p/sub")))
+        self.assertFalse(store.clash(t([]), t([], "C:/q")))
+
+    def test_how_many_at_a_time(self):
+        prefs = accounts.set_prefs(self.store, parallel=4)
+        with mock.patch.object(folders, "available", lambda: True):
+            self.assertEqual([accounts.slots(prefs, s) for s in ("app", "web:Default")], [4, 1])
+            with mock.patch.object(accounts, "PARALLEL", 2):
+                self.assertEqual([accounts.slots(prefs, s) for s in ("app", "web:Default")], [2, 2])
+        with mock.patch.object(folders, "available", lambda: False):
+            self.assertEqual(accounts.slots(prefs, "app"), 1)
+        for bad in (0, 16, 2.5, True, "3"):
+            with self.assertRaises(BadRequest):
+                api.settings(self.store, parallel=bad)
+        self.assertEqual(api.settings(self.store)["parallel"], 4)
+
     def test_same_files_spelled_differently(self):
         root = self.project()
         kw = dict(dir=str(root), surface="app", worker=lambda t: None)
@@ -1675,6 +1700,14 @@ class AccountTests(TaskCase):
         self.store.kv_set("account-scanned", "1")
         accounts.set_prefs(self.store, together=True)  # most of these tests are about how tasks spread
 
+    def test_what_comes_next_knows_the_free_slots(self):
+        self.plans(app="Ultra", default="Pro")
+        self.settings(default="app", rotate="first", parallel=2)
+        with mock.patch.object(folders, "available", lambda: True):
+            for expected in ("app", "app", "web:Default"):
+                self.assertEqual(accounts.next_up(self.store), expected)
+                self.assertEqual(self.claim(self.add()), expected)
+
     def choices(self, mode="task"):
         return list(accounts.view(self.store).choices(mode))
 
@@ -2138,15 +2171,16 @@ class AccountTests(TaskCase):
         self.assertIn("p1@x.com", "".join(screens))
         self.assertIn("就绪 · 当前使用 ", screens[-2])
         screens.clear()
-        self.assertEqual(press("2", R, D, L, D, D, OK, D, R, ESC),
-                         {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "models": ["Carbon"], "free": True})
+        self.assertEqual(press("2", R, D, L, D, D, R, D, OK, D, R, ESC),
+                         {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "parallel": 5, "models": ["Carbon"], "free": True})
         plain = menu._STYLE.sub("", screens[-2])
         for shown in (
             "GeminiDock",
             "默认账号",
             "运行位置    仅网页  仅桌面端  网页优先  [桌面优先]",
             "账号切换    [固定单号]  故障时换  多号轮换",
-            "并发策略    单号串行  [多号并行]",
+            "并发策略    单号运行  [多号并行]",
+            "同时任务    1 个  2 个  3 个  [5 个]  8 个",
             "默认模型    Carbon/Neon  [仅 Carbon]  仅 Neon  仅 Helium",
             "免费账号    禁用  [允许]",
             "账号开关    已启用 4 个",
@@ -2157,7 +2191,7 @@ class AccountTests(TaskCase):
             self.assertIn(shown, plain)
         self.assertEqual(menu.fields(self.store)[0].line(30), "[桌面优先]  ←→ 还有 3 个可选")
         self.assertIn("不可用：", plain)  # only an account that needs the extension
-        press("7", OK, D, OK, ESC, U, D, ESC)
+        press("8", OK, D, OK, ESC, U, D, ESC)
         self.assertEqual(len(accounts.view(self.store).off), 1)
         self.assertIn("已启用 3 个，已停用 1 个", menu._STYLE.sub("", screens[-2]))
         for screen in screens:
@@ -2826,6 +2860,149 @@ class FolderTests(TaskCase):
             _, out = self.run_task(page, root=self.root)
         self.assertEqual((out["state"], len(page.sent)), ("done", 1))
 
+    def late(self, seconds, work):
+        """Does `work` on a message that gets there when the time limit of one minute was over `seconds` ago."""
+        def do(folder, n):
+            self.store.update(folder.name, deadline=time.time() - seconds)
+            work(folder, n)
+        return do
+
+    def test_gemini_may_finish_what_it_is_at_when_the_time_is_up(self):
+        page = self.gemini(self.late(1, self.edit(2)))
+        page.busy_polls, page.steps = 20, True
+        _, out = self.run_task(page, root=self.root, timeout_min=1)
+        self.assertEqual((out["state"], len(page.sent), page.stopped), ("done", 1, 0))
+        self.assertIn("到时限了，但 Gemini 还在做", "".join(x for _, x in self.store.events(out["task_id"], 50)))
+
+    def test_stopping_answers_the_question_of_the_desktop_app(self):
+        """Seen on 29 December 2026: the question stayed open, Gemini went on, and the next task would have waited for the person."""
+        for report in (False, True):  # does the report get there at the last moment
+            seen: list[Path] = []
+            page = self.gemini(self.late(90, lambda folder, n: seen.append(folder)))
+            page.busy_polls, page.confirms, page.confirm_late = 10**6, True, 2
+            page.on_stop = (lambda: self.edit(2)(seen[0], 1)) if report else None
+            with self.subTest(report=report):
+                _, out = self.run_task(page, root=self.root, timeout_min=1)
+                self.assertEqual((out["state"], page.stopped, page.confirming), ("done" if report else "timeout", 1, False))
+
+    def test_a_question_left_open_is_closed_without_stopping_gemini(self):
+        page = self.gemini(self.edit(2))
+        page.confirming = page.foreground = True
+        page.idle_ms = 0
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY), gemini.Driver("app", self.store, page.bridge).session() as ui:
+            with self.assertRaises(gemini.UserBusy):  # the person may have just asked for it
+                ui.ready()
+            self.assertTrue(page.confirming)
+            page.foreground = False
+            self.assertIsNotNone(ui.ready().editor)
+        self.assertEqual((page.confirming, page.stopped), (False, 0))
+
+    def test_parts_of_one_project_at_the_same_time(self):
+        """Two tasks with a file each: both are at work at once, and neither takes the other's file for a mistake or its own."""
+        page, gate, seen = FakeGemini(lambda m, c: "好了"), threading.Barrier(2, timeout=20), []
+
+        def answer(message, conversation):
+            task_id, n = whose(message)
+            rel = self.store.get(task_id)["options"]["allow"][0]
+
+            def work():
+                gate.wait()  # only if both have been sent
+                seen.append(len([t for t in self.store.recent(9, active_only=True) if t["state"] == "running"]))
+                (self.root / rel).write_text("done\n", newline="\n")
+                gate.wait()
+                (self.root / ".gemini-task" / task_id / f"report-{n}.md").write_text("状态：完成\n做好了", "utf-8")
+            threading.Thread(target=work, daemon=True).start()
+            return "好了"
+        page.answer, page.folders, page.busy_polls = answer, [str(self.root)], 15
+        ids = [api.dispatch(self.store, dir=str(self.root), brief={**BRIEF, "goal": rel}, surface="app", allow=[rel], worker=self.start(page))["task_id"] for rel in ("a.py", "b.txt")]
+        outs = [api.wait(self.store, i, 40) for i in ids]
+        self.assertEqual([o["state"] for o in outs], ["done", "done"])
+        self.assertEqual((seen, len(page.sent), len(page.conversations)), ([2, 2], 2, 2))
+        self.assertNotIn("范围之外", outs[0]["result"] + outs[1]["result"])
+        self.assertEqual(api.revert(self.store, ids[0])["restored"], ["a.py"])
+        self.assertEqual((self.root / "b.txt").read_text(), "done\n")
+
+    def test_the_window_is_left_alone_while_others_need_it(self):
+        def work(folder, n):
+            threading.Timer(1.5, lambda: self.edit(2)(folder, n)).start()
+        page = self.gemini(work)
+        page.busy_polls = 5
+        now, looks, session = time.time(), [], gemini.Driver.session
+        self.store.add(dict(task_id="other", key="k", dir="C:/elsewhere", task_dir="C:/elsewhere", surface="app", mode="task", state="running", created=now, heartbeat=now + 99, options={}))
+
+        def spy(driver, *a, **kw):
+            looks.append(1)
+            return session(driver, *a, **kw)
+        with mock.patch.object(gemini.Driver, "session", spy):
+            _, out = self.run_task(page, root=self.root, allow=["a.py"])
+        self.assertEqual(out["state"], "done")
+        self.assertLess(len(looks), 12)
+
+    def neighbour(self, **fields):
+        """Another task that Gemini works on in the same project."""
+        now = time.time()
+        self.store.add(dict(task_id="other", key="k", dir=str(self.root), task_dir=str(self.root), surface="app", mode="task", state="running", created=now, heartbeat=now + 99, options={"via": "folder", "allow": ["b.txt"]}))
+        self.store.update("other", phase="wait", started=now, **fields)
+
+    def test_trouble_stays_trouble_while_others_share_the_window(self):
+        self.neighbour()
+        page, looks, session = self.gemini(lambda folder, n: None), [], gemini.Driver.session
+        page.busy_polls = 10**6
+
+        def signed_out(driver, *a, **kw):
+            looks.append(1)
+            if len(looks) > 2:  # sent, and looked at once
+                raise gemini.AccountBlocked("还没登录")
+            return session(driver, *a, **kw)
+        with mock.patch.object(gemini.Driver, "session", signed_out), mock.patch.object(engine, "LOOK_EVERY", 0.3):
+            out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, surface="app", allow=["a.py"], worker=self.start(page))
+            _until_human(self.store, out["task_id"])
+            time.sleep(0.8)
+            self.assertEqual(self.store.get(out["task_id"])["state"], "needs_human")
+            self.assertNotIn("已恢复", "".join(x for _, x in self.store.events(out["task_id"], 50)))
+            api.cancel(self.store, out["task_id"])
+
+    def test_done_is_done_though_the_window_is_in_use(self):
+        self.neighbour()
+
+        def work(folder, n):
+            self.edit(2)(folder, n)
+            page.foreground, page.idle_ms = True, 0
+            threading.Timer(0.3, lambda: setattr(page, "current", None)).start()  # the person opens something else
+        page = self.gemini(work)
+        page.busy_polls = 10**6
+        _, out = self.run_task(page, root=self.root, allow=["a.py"])
+        self.assertEqual((out["state"], page.stopped), ("done", 0))
+
+    def test_a_check_waits_for_what_others_have_half_written(self):
+        def work(folder, n):
+            self.edit(2)(folder, n)
+            (self.root / "b.txt").write_text("half")
+            self.neighbour()
+
+            def finish():
+                (self.root / "b.txt").write_text("whole")
+                self.store.update("other", phase="process")
+            threading.Timer(4, finish).start()
+        page = self.gemini(work)
+        _, out = self.run_task(page, root=self.root, allow=["a.py"], checks=[f'"{sys.executable}" -c "assert open(\'b.txt\').read() != \'half\'"'])
+        self.assertEqual((out["state"], len(page.sent)), ("done", 1))
+        self.assertIn("任务 other 还在改同一个项目", "".join(x for _, x in self.store.events(out["task_id"], 50)))
+
+    def test_late_and_not_good_enough_still_shows_what_there_is(self):
+        _, out = self.run_task(self.gemini(self.late(1, self.edit(3))), root=self.root, timeout_min=1, checks=[PASS])
+        self.assertEqual((out["state"], out["round"]), ("timeout", 1))
+        self.assertIn("改了 x", out["result"])
+        self.assertIn("AssertionError", out["result"])
+
+    def test_only_files_of_the_other_task_are_its_own(self):
+        w = lambda: engine.Worker(self.store, "me", gemini.Driver("app", self.store, lambda: None))  # noqa: E731
+        now = time.time()
+        for name, where, allow in (("me", self.root, ["a.py"]), ("far", self.root.parent / "elsewhere", ["**/*.txt", "**"]), ("near", self.root, ["b.txt"])):
+            self.store.add(dict(task_id=name, key=name, dir=str(where), task_dir=str(self.root), surface="app", mode="task", state="running", created=now, heartbeat=now, options={"allow": allow}))
+            self.store.update(name, started=now)
+        self.assertEqual(w()._not_from_others(self.store.get("me"), ["b.txt", "c.txt"]), ["c.txt"])
+
     def test_a_refresh_does_not_stop_gemini(self):
         page = self.gemini(self.edit(2))
         page.busy_polls = 40
@@ -2991,6 +3168,25 @@ class CopyTests(FolderTests):
     test_the_conversation_gets_its_name_here_too = test_a_long_task_that_shows_its_steps_is_left_to_work = None
     test_what_was_done_before_stopping_halfway_can_be_reverted = None
     test_a_refresh_does_not_stop_gemini = test_a_web_task_still_carries_everything = None
+    test_trouble_stays_trouble_while_others_share_the_window = test_done_is_done_though_the_window_is_in_use = None
+    test_a_check_waits_for_what_others_have_half_written = test_late_and_not_good_enough_still_shows_what_there_is = None
+    test_only_files_of_the_other_task_are_its_own = None
+    test_parts_of_one_project_at_the_same_time = test_the_window_is_left_alone_while_others_need_it = None
+    test_gemini_may_finish_what_it_is_at_when_the_time_is_up = test_a_question_left_open_is_closed_without_stopping_gemini = None
+
+    def test_stopping_answers_the_question_of_the_desktop_app(self):
+        """What the copy has when the time is up counts, its report included."""
+        seen = []
+
+        def work(desk, box, n):
+            self.store.update(box.name, deadline=time.time() - 90)
+            seen.extend((desk, box))
+        page = self.gemini(work)
+        page.busy_polls, page.confirms = 10**6, True
+        page.on_stop = lambda: self.does({"a.py": "x = 2\n"})(*seen, 1)
+        _, out = self.run_task(page, root=self.root, timeout_min=1)
+        self.assertEqual((out["state"], page.stopped, page.confirming), ("done", 1, False))
+        self.assertEqual((self.root / "a.py").read_text(), "x = 2\n")
 
 
 class FolderListTests(unittest.TestCase):

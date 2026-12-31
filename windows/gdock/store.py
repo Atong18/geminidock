@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -166,14 +167,14 @@ class Store:
             except sqlite3.IntegrityError:  # the same brief is already running as another task
                 return False
 
-    def claim_slot(self, task_id: str, owner: str, limit: int, look: Callable[[dict[str, str]], "View"] | None = None) -> str:
+    def claim_slot(self, task_id: str, owner: str, limit: int | Callable[[str], int], look: Callable[[dict[str, str]], "View"] | None = None) -> str:
         """Move queued -> running when it is this task's turn. Returns '' on success, else what it waits for.
 
         A task whose account is open gets one here: the highest score of View.choices that has a free slot, and among
         equals the least busy one. Tasks that came first go first, unless they cannot start yet. `look` turns the stored account records into a view; it is called inside the
-        transaction, so an account that was just switched off is never taken.
+        transaction, so an account that was just switched off is never taken. `limit`: tasks at a time, for all accounts or by surface.
         """
-        now = time.time()
+        now, slots = time.time(), limit if callable(limit) else lambda surface: limit
         with self._db(write=True) as db:
             me = self._task(db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone())
             if me["owner"] != owner:
@@ -183,9 +184,9 @@ class Store:
             alive = [self._task(r) for r in db.execute(
                 "SELECT * FROM tasks WHERE state IN ('queued','running','needs_human') AND task_id<>? AND heartbeat>?", (task_id, now - LEASE_SECONDS))]
             busy = [t for t in alive if t["state"] != QUEUED]
-            same_dir = next((t for t in busy if _overlap(t["dir"], me["dir"])), None)
+            same_dir = next((t for t in busy if clash(t, me)), None)
             if same_dir:
-                return f"任务 {same_dir['task_id']} 正在改同一个目录"
+                return f"任务 {same_dir['task_id']} 正在改同一个目录，可能改到同样的文件"
             view = look(self._kv(db, "account")) if look else None
             cached: dict[tuple[str, tuple[str, ...] | None], dict[str, tuple[int, str]]] = {}
 
@@ -208,24 +209,24 @@ class Store:
 
             def free(t: dict) -> dict[str, tuple[int, int]]:
                 load = {s: sum(s == w or bool(a) and a == b for w, b in taken) for s, (_, a) in options(t).items()}
-                return {s: (-options(t)[s][0], n) for s, n in load.items() if n < limit}
+                return {s: (-options(t)[s][0], n) for s, n in load.items() if n < slots(s)}
 
             mine, open_to_me = options(me), free(me)
             if not mine:
                 return NO_ACCOUNT
             if view and not view.prefs["together"]:  # Google takes several accounts at work on one computer for pooling
-                running = {account(t) or t["surface"] for t in busy if t["state"] == RUNNING}
-                open_to_me = {s: v for s, v in open_to_me.items() if not running - {mine[s][1] or s}}
+                running = [(t["surface"], account(t)) for t in busy if t["state"] == RUNNING]
+                open_to_me = {s: v for s, v in open_to_me.items() if all(s == w or bool(a) and a == mine[s][1] for w, a in running)}
                 if not open_to_me:
                     return "一次只用一个账号，另一个账号上的任务结束后再开始"
             if not open_to_me:
-                return f"{'、'.join(mine)} 已各有 {limit} 个任务在跑" if len(mine) > 1 else f"{next(iter(mine))} 已有 {limit} 个任务在跑"
+                return "、".join(f"{s} 已有 {slots(s)} 个任务在跑" for s in mine)
 
             def rival(t: dict) -> bool:
                 """Came first, could start right now, and wants something this task wants."""
-                if t["state"] != QUEUED or (t["created"], t["task_id"]) > (me["created"], task_id) or any(_overlap(t["dir"], b["dir"]) for b in busy) or not free(t):
+                if t["state"] != QUEUED or (t["created"], t["task_id"]) > (me["created"], task_id) or any(clash(t, b) for b in busy) or not free(t):
                     return False
-                return _overlap(t["dir"], me["dir"]) or any(s == x or bool(a) and a == y for s, (_, a) in options(t).items() for x, (_, y) in mine.items())
+                return clash(t, me) or any(s == x or bool(a) and a == y for s, (_, a) in options(t).items() for x, (_, y) in mine.items())
 
             ahead = sum(map(rival, alive))
             if ahead:
@@ -288,6 +289,32 @@ class Store:
             db.execute("INSERT INTO kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (f"hwnd:{surface}", str(hwnd)))
 
 
-def _overlap(a: str, b: str) -> bool:
+def clash(a: dict, b: dict) -> bool:
+    """May two tasks change the same file? Not if both only propose, or if what they may write is apart for certain."""
+    if not overlap(a["dir"], b["dir"]) or not (a["options"].get("apply", True) or b["options"].get("apply", True)):
+        return False
+    return not (_reach(a) and _reach(b)) or any(_meet(x, y) for x in _reach(a) for y in _reach(b))
+
+
+def _reach(task: dict) -> list[tuple[str, bool]]:
+    """What a task may write, as absolute paths: (the part before the first wildcard, is there a wildcard). Empty: anything."""
+    out = []
+    for pattern in task["options"].get("allow") or []:
+        pattern = pattern.strip().replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        if not pattern or pattern == ".":
+            return []
+        fixed = re.split(r"[*?]", pattern)[0]
+        out.append((f"{task['dir']}/{fixed if fixed != pattern else pattern.rstrip('/')}".replace("\\", "/").lower(), fixed != pattern))
+    return out
+
+
+def _meet(x: tuple[str, bool], y: tuple[str, bool]) -> bool:
+    """Can there be a file under both? A path without a wildcard is a file, or a folder with all that is in it."""
+    return any(a[0] == b[0] or b[0].startswith(a[0] if a[1] else a[0] + "/") for a, b in ((x, y), (y, x)))
+
+
+def overlap(a: str, b: str) -> bool:
     a, b = (os.path.normcase(os.path.normpath(x)) for x in (a, b))
     return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)

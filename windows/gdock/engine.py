@@ -22,12 +22,12 @@ from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer,
 from . import gemini
 from .gemini import Driver
 from .protocol import Answer, copy_note, folder_file, folder_message, next_message, parse_answer, report_status, whose
-from .store import ACTIVE, AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, STATE_DIR, Store, nothing_sent, open_choice
-from .workspace import DESK_ROOT, TASK_ROOT, Workspace, read_file, write_file
+from .store import ACTIVE, AUTO, NEEDS_HUMAN, NO_ACCOUNT, QUEUED, RUNNING, STATE_DIR, Store, nothing_sent, open_choice, overlap
+from .workspace import DESK_ROOT, TASK_ROOT, Workspace, matches, read_file, write_file
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
 
-MAX_PARALLEL = max(1, int(os.environ.get("GEMINIDOCK_PARALLEL", "1")))  # more means switching conversations in one window
+LOOK_EVERY = 60.0  # seconds between looks at a conversation while other tasks share the window; the report in the folder needs none
 PROMPT_BUDGET = int(os.environ.get("GEMINIDOCK_PROMPT_CHARS", "100000"))
 CHECK_TIMEOUT = 900.0
 MAX_REVISIONS = 3  # answers sent back because a change did not apply or a check failed
@@ -116,7 +116,9 @@ def clear(task: dict) -> None:
         shutil.rmtree(copy / TASK_ROOT, ignore_errors=True)  # first: without it `settle` knows that the rest is no longer complete
         shutil.rmtree(copy, ignore_errors=True)
         if not any(p.name != ".gitignore" for p in copy.parent.glob("*")):
-            shutil.rmtree(copy.parent, ignore_errors=True)
+            with contextlib.suppress(OSError):  # another task may be putting its own copy there right now
+                (copy.parent / ".gitignore").unlink(missing_ok=True)
+                copy.parent.rmdir()
 
 
 class Finished(Exception):
@@ -214,12 +216,22 @@ class Worker:
                 if task["cancel"]:
                     self._stop_generation(task)
                     raise Finished("cancelled", "任务已取消。")
-                if time.time() > task["deadline"]:
+                if time.time() > task["deadline"] and not self._overtime(task):
                     self._stop_generation(task)
+                    if task["phase"] == "wait" and in_folder(task) and self.report(task["round"]):  # it got there just now
+                        self.set(phase="process")
+                        continue
                     raise Finished("timeout", "超过时限仍未完成。", "timeout")
                 began = time.time()
                 try:
-                    {"send": self._send, "wait": self._wait, "process": self._process}[task["phase"]](task)
+                    try:
+                        {"send": self._send, "wait": self._wait, "process": self._process}[task["phase"]](task)
+                    except (UserBusy, ScreenLocked, WindowUnavailable, NeedsHuman):
+                        if not self._delivered(task):
+                            raise
+                        self.set(phase="process", state=RUNNING)  # the window would only show that Gemini is done, and let us name the conversation
+                        failures, human_since = 0, 0.0
+                        continue
                     failures = 0
                     if human_since or task["state"] == NEEDS_HUMAN:
                         human_since = 0.0
@@ -295,6 +307,36 @@ class Worker:
         """Time spent waiting for the person does not use up the task's time limit."""
         self.set(deadline=self.task()["deadline"] + (time.time() - began))
 
+    def _delivered(self, task: dict) -> bool:
+        """Is the report of the round Gemini works on in the folder, and complete? It is the last thing Gemini writes there."""
+        if task["phase"] != "wait" or not in_folder(task) or not self.report(task["round"]):
+            return False
+        name, copy = f"report-{task['round']}.md", desk(task)
+        file = next(f for f in ((copy / TASK_ROOT / self.id / name if copy else self.dir / name), self.dir / name) if f.is_file())
+        return time.time() - file.stat().st_mtime > 10 * self.pace
+
+    def _at_work_here(self, task: dict) -> list[str]:
+        """Other tasks for which Gemini is changing files in this project right now, or has to change them again."""
+        return [t["task_id"] for t in self.store.recent(50, active_only=True) if t["task_id"] != self.id and t["state"] == RUNNING and in_folder(t) and not desk(t)
+                and (t["phase"] == "wait" or t["phase"] == "send" and t["round"] > 1) and overlap(t["dir"], task["dir"])]
+
+    def _overtime(self, task: dict) -> bool:
+        """The time is up: go on all the same? What has been delivered is still looked at, and while Gemini is visibly at
+        work it gets as much time again. On 29 December 2026 a task was cut off 27 seconds before it was done."""
+        if task["phase"] == "process":
+            return True
+        c, now, extra = task["counters"], time.time(), task["options"]["timeout_min"] * 60
+        if task["phase"] != "wait" or c.get("idle") or now > task["deadline"] + extra:
+            return False
+        if (c.get("seen") or [0])[0] != task["round"]:
+            return True  # nobody has looked yet
+        if now - c["seen_at"] > STALL:
+            return False
+        if not c.get("overtime"):
+            self.count("overtime")
+            self.say(f"到时限了，但 Gemini 还在做，最多再等 {extra / 60:g} 分钟")
+        return True
+
     def _wait_turn(self) -> None:
         tick, stuck, looked = time.time(), 0.0, time.time()
         while True:
@@ -306,7 +348,8 @@ class Worker:
                 task["deadline"], tick = task["deadline"] + now - tick, now
                 self.set(deadline=task["deadline"])
             names = accounts.surfaces()
-            why = self.store.claim_slot(self.id, self.owner, MAX_PARALLEL, lambda kv: accounts.View(kv, names))
+            prefs = accounts.view(self.store).prefs
+            why = self.store.claim_slot(self.id, self.owner, lambda surface: accounts.slots(prefs, surface), lambda kv: accounts.View(kv, names))  # noqa: B023
             if not why:
                 # Always from the row: a worker that lost its lease in between may still point at another window.
                 self.driver.surface = surface = self.task()["surface"]
@@ -400,6 +443,8 @@ class Worker:
             ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
             if self.task()["cancel"]:
                 return
+            if not ok and self._at_work_here(task):
+                continue  # may well be due to files that are half written, so it says nothing
             base[command] = {"ok": ok, "failed": sorted(failing_tests(output))}
         broken = [f"- `{c}`" + (": " + ", ".join(b["failed"][:30]) if b["failed"] else " (fails, no test names found)") for c, b in base.items() if not b["ok"]]
         prompt = self.dir / "brief.md" if folder else self.prompt(task)
@@ -553,6 +598,12 @@ class Worker:
 
     def _wait(self, task: dict) -> None:
         n, conv_id, started = task["round"], task["conv_id"], self.prompt(task).stat().st_mtime
+        crowded = any(t["surface"] == task["surface"] and t["task_id"] != self.id for t in self.store.recent(50, active_only=True) if t["state"] != QUEUED)
+        if in_folder(task) and crowded:  # leave the window to the others, unless there is something to see
+            c = task["counters"]
+            if not c.get("idle") and (c.get("seen") or [0])[0] == n and time.time() - c.get("looked", 0) < LOOK_EVERY and not self.report(n):
+                self.sleep(3)
+                return
         pause = 0.0
         checked_ready = False
         with self.driver.session(lock_timeout=30.0, conv_id=conv_id) as ui:
@@ -609,6 +660,8 @@ class Worker:
                     raise WindowUnavailable(f"页面持续离开对话 {conv_id}（当前 {page.url or '无'}），稍后重试")
             self.sleep(pause)
             return
+        if crowded:  # only now: a look that failed has to be tried again
+            self.set(counters={**self.task()["counters"], "looked": time.time()})
         if task["counters"].get("nav_away"):
             self.count("nav_away", reset=True)
         if in_folder(task) and n == 1 and not task["options"].get("attached"):
@@ -656,7 +709,6 @@ class Worker:
             self._next_round("You stopped before finishing. Continue from where you stopped and complete the task. "
                              "Do not repeat blocks that were already complete; send again in full any block that was cut off.", keep_span=True)
             return
-        crowded = any(t["surface"] == task["surface"] and t["task_id"] != self.id for t in self.store.recent(20, active_only=True))
         elapsed = time.time() - started
         self.sleep((3 if elapsed < 60 else 6 if elapsed < 300 else 12) + (3 if crowded else 0))
 
@@ -732,9 +784,25 @@ class Worker:
             return self._verify(task, Answer(report=report, status="partial" if clash and report_status(report) != "blocked" else report_status(report)))
         if changed and not opts.get("apply", True):
             report += "\n\n## 说好只出方案，但这些文件变了\n" + "\n".join(f"- {p}" for p in changed) + "\n可以用 revert 撤销。"
+        others = self._not_from_others(task, others)
         if others:
             report += "\n\n## 范围之外也有文件变了\n可能是 Gemini 改的，也可能是你自己改的，没有动它们，请检查：\n" + "\n".join(f"- {p}" for p in others[:50])
         self._verify(task, Answer(report=report, status=report_status(report)))
+
+    def _not_from_others(self, task: dict, rels: list[str]) -> list[str]:
+        """Without what tasks that ran at the same time were there to change."""
+        for t in self.store.recent(200):
+            allow, root = t["options"].get("allow"), t["dir"]
+            if t["task_id"] == self.id or not allow or not t["started"] or not (t["state"] in ACTIVE or t["finished"] > task["started"]):
+                continue
+            def theirs(rel: str) -> bool:
+                try:
+                    inner = os.path.relpath(self.ws.root / rel, root).replace("\\", "/")
+                except ValueError:  # another drive
+                    return False
+                return not inner.startswith("../") and matches(inner, allow)  # noqa: B023
+            rels = [r for r in rels if not theirs(r)]
+        return rels
 
     def _process(self, task: dict) -> None:
         if in_folder(task):
@@ -781,17 +849,26 @@ class Worker:
         checks = opts.get("checks") or []
         results = []
         if checks and opts.get("apply", True):
-            failed = []
             brief = (self.dir / "brief.md").read_text("utf-8") if (self.dir / "brief.md").exists() else ""
-            for command in checks:
-                self.say(f"运行验收命令：{command}")
-                ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
-                if self.task()["cancel"]:
-                    return
-                status = "pass" if ok else self._judge(opts.get("baseline", {}).get(command), output, brief)
-                results.append((command, status, output))
-                if status == "fail":
-                    failed.append(f"$ {command}\n{output}")
+            for again in (False, True):
+                failed, results = [], []
+                for command in checks:
+                    self.say(f"运行验收命令：{command}")
+                    ok, output = self.ws.run_check(command, CHECK_TIMEOUT, lambda: self.task()["cancel"])
+                    if self.task()["cancel"]:
+                        return
+                    status = "pass" if ok else self._judge(opts.get("baseline", {}).get(command), output, brief)
+                    results.append((command, status, output))
+                    if status == "fail":
+                        failed.append(f"$ {command}\n{output}")
+                others = self._at_work_here(task) if failed and not again else []
+                if not others:
+                    break
+                self.say(f"验收没通过，但任务 {'、'.join(others)} 还在改同一个项目，等它做完再验一次")
+                while self._at_work_here(task):  # one that is at its own checks does not count, so two never wait for each other
+                    if self.task()["cancel"]:
+                        return
+                    self.sleep(3)
             self.file(n, "checks.txt").write_text("\n\n".join(f"[{LABELS[s]}] {c}\n{o}" for c, s, o in results), "utf-8")
             if failed:
                 if ans.status == "blocked":
@@ -828,6 +905,8 @@ class Worker:
         (out / "changes.txt").write_text("\n\n".join(parts), "utf-8")
 
     def _send_back(self, body: str, give_up: Finished | None = None) -> None:
+        if give_up and time.time() > self.task()["deadline"]:  # there is no time for another round, so say what there is
+            raise Finished("timeout", f"到时限了，验收没有通过，来不及再改。\n\n{give_up.report}", "timeout")
         if self.count("revisions") > MAX_REVISIONS:
             raise give_up or Finished("failed", f"改了 {MAX_REVISIONS} 轮仍不合格。最后一次的问题：\n{body[:3000]}", "revisions_exhausted")
         self.say(f"第 {self.task()['round']} 轮不合格，退回给 Gemini 修改")

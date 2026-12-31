@@ -32,6 +32,9 @@ class FakeGemini:
         self.pending = ""  # such a message
         self.names, self.naming, self.actions = None, None, False  # names of conversations, if they have a menu; the text in "Rename this chat"; is the menu open
         self.steps, self.stopped = False, 0  # does it show a new step at every look; how often "stop" was pressed
+        self.confirms, self.confirming = False, False  # does it ask before it stops, as the desktop app does; is that question open
+        self.confirm_late = 0  # how many looks at the page show neither the stop button nor yet that question
+        self.on_stop = None  # called when Gemini really stops
         self.lost = False  # does a conversation without an answer disappear when the page is loaded anew
         self.lose_clicks = 0
         self.on_fill = None  # called once, right after the input box was filled
@@ -140,6 +143,17 @@ class FakeGemini:
             add("edit", "Rename this chat", "name", cls="native-input", value=self.naming)
             add("button", "Cancel", "cancel-name")
             add("button", "Rename", "save-name", **({"disabled": True} if self.naming in ("", self.names.get(self.current, "")) else {}))
+            return out
+        if self.confirming and self.confirm_late:
+            self.confirm_late -= 1
+            return [o for o in out if not o["name"].startswith("停止")]
+        if self.confirming:  # as of 29 December 2026
+            out, self.map = out[:1], {0: None}
+            add("window", "Cancel response generation?", cls="mat-mdc-dialog-container mdc-dialog cdk-dialog-container mat-mdc-dialog-container-with-actions mdc-dialog--open", rect=[0, 0, 9, 9])
+            add("text", "Cancel response generation?")
+            add("text", "To ask a new question, you can wait until the response is cancelled or start a new chat.")
+            add("button", "No", "stop-no", cls="mdc-button mat-mdc-button")
+            add("button", "Yes, cancel", "stop-yes", cls="mdc-button mat-mdc-button")
             return out
         if self.names is not None and self.current:
             add("button", "Open menu for conversation actions.", "actions", expand=int(self.actions))
@@ -439,9 +453,16 @@ class FakeBridge:
                 page.chosen, page.folder_menu = [*page.chosen, action[1]], False
             elif action == "clear-folders":
                 page.chosen = []
-            elif action == "stop" and not page.pending:
+            elif action == "stop" and page.confirms:
+                page.confirming = True
+            elif action == "stop-no":
+                page.confirming = False
+            elif action in ("stop", "stop-yes") and not page.pending:
+                page.confirming = False
                 page.stopped += 1
                 page.conversations[page.current][-1][2] = 0
+                if page.on_stop:
+                    page.on_stop()
             elif isinstance(action, tuple) and action[0] == "open":
                 page.current = action[1]
             elif isinstance(action, tuple) and action[0] == "mode":
