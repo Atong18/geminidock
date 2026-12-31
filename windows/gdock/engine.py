@@ -954,7 +954,7 @@ class Worker:
         touched = self.ws.touched()
         lines = [f"状态: {end.state}", "", end.report.strip()]
         if task["options"].get("low") and task["conv_id"]:
-            lines += ["", "思考强度：这次没能用高档，Gemini 的模型菜单里没有这一档。" + ("用户可以自己运行 `geminidock thinking on` 解锁。" if task["surface"] == "app" else "")]
+            lines += ["", "## 思考强度", "这次没能用高档，Gemini 的模型菜单里没有这一档。" + ("用户可以自己运行 `geminidock thinking on` 解锁。" if task["surface"] == "app" else "")]
         if touched:
             lines += ["", "## 改动文件"] + [f"- {p}" for p in sorted(touched)]
             lines += ["", f"完整差异见 {self.dir / 'changes.patch'}", f'撤销改动：`python "{LAUNCHER}" revert {self.id}`']

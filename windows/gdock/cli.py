@@ -31,19 +31,27 @@ def show_accounts(out: dict) -> None:
         print(out["note"], file=sys.stderr)
 
 
-def follow(store: Store, task_id: str) -> int:
-    last = None
+def follow(store: Store, task_ids: list[str]) -> int:
+    """Wait for all of them. A person at a terminal sees the progress; an agent that runs this in the background gets only the outcome."""
+    live, last = sys.stderr.isatty(), {}
     while True:
-        out = api.wait(store, task_id, 5)
-        if out["message"] != last:
-            last = out["message"]
-            print(f"[{out['elapsed_sec']:>4}s] {out['state']}: {last}", file=sys.stderr, flush=True)
-        if out["state"] not in ACTIVE:
-            print(out["result_path"])
-            return EXIT.get(out["state"], 1)
-        if out["state"] == NEEDS_HUMAN:
-            print(f"处理后任务会自动继续，用 wait {task_id} 接着看。", file=sys.stderr)
+        outs = api.wait_all(store, task_ids, 5)
+        for out in outs:
+            if live and out["message"] != last.get(out["task_id"]):
+                last[out["task_id"]] = out["message"]
+                print(f"[{out['elapsed_sec']:>4}s] {out['title'] + ' ' if len(outs) > 1 else ''}{out['state']}: {out['message']}", file=sys.stderr, flush=True)
+        stuck = [o for o in outs if o["state"] == NEEDS_HUMAN]
+        if stuck:
+            for out in stuck:
+                print(f"{out['title']}（{out['task_id']}）需要用户处理：{out['message']}", file=sys.stderr)
+            print(f"处理后任务会自动继续，用 wait {' '.join(task_ids)} 接着看。", file=sys.stderr)
             return EXIT[NEEDS_HUMAN]
+        if all(o["state"] not in ACTIVE for o in outs):
+            for out in outs:
+                print(out["result_path"], flush=True)
+                if not live:
+                    print(f"{out['title']}（{out['task_id']}）\n{out.get('result') or out['message']}\n", file=sys.stderr, flush=True)
+            return next((code for code in (EXIT.get(o["state"], 1) for o in outs) if code), 0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,7 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--check", action="append", default=None)
     f.add_argument("--no-wait", action="store_true")
 
-    for name, text in (("wait", "等待任务结束"), ("cancel", "取消任务"), ("revert", "撤销任务的改动")):
+    sub.add_parser("wait", help="等待任务结束，可以写几个").add_argument("task_id", nargs="+")
+    for name, text in (("cancel", "取消任务"), ("revert", "撤销任务的改动")):
         sub.add_parser(name, help=text).add_argument("task_id")
     sub.add_parser("status", help="查看进度").add_argument("task_id", nargs="?")
     sub.add_parser("check", help="检查环境，不发送消息").add_argument("--surface", default="auto")
@@ -157,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.no_wait:
             show(out)
             return 0
-        return follow(store, out["task_id"])
+        return follow(store, [out["task_id"]])
     except GdockError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2

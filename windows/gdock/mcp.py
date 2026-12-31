@@ -7,24 +7,36 @@ import sys
 import threading
 
 from . import __version__, api
-from .accounts import ROTATE, WHERE
+from .accounts import ROTATE, WHERE, rank
 from .errors import BadRequest, GdockError
 from .protocol import SECTIONS
-from .store import Store
+from .store import ACTIVE, NEEDS_HUMAN, Store
+
+def _word(path) -> str:
+    text = str(path).replace("\\", "/")  # the same in PowerShell and in bash
+    return f'"{text}"' if " " in text else text
+
+
+WAIT_COMMAND = f"{_word(sys.executable)} -X utf8 {_word(api.LAUNCHER)} wait"
 
 INSTRUCTIONS = """把一件独立的工作派给用户的 Gemini（桌面端或网页端的任务模式）在后台完成。
 Gemini 看不到你和用户的对话，所以 background / goal / scope / acceptance 要写到不看上下文也能开工；用 files 写明它必须看的文件。
 派到桌面端时，Gemini 直接在用户关联过的文件夹里读写，消息里只有一句话；项目不在里面也照常派，会自动用工作副本，做完带回项目，不要叫用户去添加文件夹。派到网页端时文件内容会随消息发过去。
-流程：dispatch 立即返回 task_id，然后反复调用 wait 直到 state 不是 queued/running。结束后先检查 result 和 git diff，再决定是否用 followup 让同一个 Gemini 对话返工。
+流程：dispatch 立即返回 task_id，等它结束，看 result 决定收下，还是用 followup 让同一个 Gemini 对话返工。
+派活是为了让你自己这条对话保持干净，它的上下文很快会满，所以：
+- 派之前只看够写任务书的内容。查资料、读大文件、写成稿、改代码都写进任务书交给 Gemini，不要自己先做一遍。
+- 等的时候不做同一件活，也不要反复查进度。能在后台运行命令、结束时会叫醒你的宿主（如 Antigravity、Claude Code），就在后台运行 `@WAIT@ <task_id> [<task_id> …]`，然后结束这一轮；不能的才用 wait 工具，几个任务用逗号写在一次里。
+- 结束后看 result 里的摘要和验收命令的结果，只抽查有疑点的地方，不要把成品或整份报告读回来。验收尽量写成 checks，由本机程序去跑。要改就用 followup 说清楚，不要自己重写。
+- 自己运行输出很长的命令时，写进文件，只看结尾。
 账号默认自动分配：先照用户自己的设置（默认账号、网页还是桌面应用、怎么轮换），再按套餐高低挑空闲的，会避开用户正在用的窗口。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
 账号的问题自己处理，不要停下来让用户挑：提示要重新扫描就调用 accounts(rescan=true) 再派；用户点名的账号用不了，而 accounts 里还有可用的，就不填 surface 直接派，事后说明换成了哪个、为什么。只有用户说过只能用那个账号，或者一个可用的都没有时才问。
 用户说以后默认用哪个账号、只用网页端、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
 一件活派成一个任务还是拆成几个，由你按情况决定，不用问用户。每个任务是一条单独的对话，判断时看这几点：
 - 几份互不相关、各自又不小，或者放在一起上下文会乱，就拆开，每份的任务书只写它要用的。小活、要改同一个文件的、后一步要用前一步结果的，就放在一个任务里，或者做完再用 followup 接着做。
 - Gemini 在一个任务里会按需要自己开子 agent，但它们只能查资料、起草，写文件的还是那一条对话。所以查得多、写得少的，一个任务就够；要写的东西多，拆成几个任务更合适。开不开、开几个子 agent 由它定，任务书里不用规定。
-拆开时：桌面端默认同时跑 3 个，多的自动排队。同一个项目里的几份要同时跑，每份都要填 allow 且互不重叠（都只审查不改文件的填 apply=false），checks 只查自己那份，否则会一个一个来。几份共用的东西（风格、接口、事实表）先写成文件，用 files 给每一份。先全部 dispatch，再逐个 wait，都结束后你自己通读、统一、验收一遍。
+拆开时：桌面端默认同时跑 3 个，多的自动排队。同一个项目里的几份要同时跑，每份都要填 allow 且互不重叠（都只审查不改文件的填 apply=false），checks 只查自己那份，否则会一个一个来。几份共用的东西（风格、接口、事实表）先写成文件，用 files 给每一份。先全部 dispatch，再一起等。几份需要通读统一时，再派一个任务去做，不要自己全读一遍。
 error=no_answer 表示 Gemini 一直不回应或只说出错，把 result 里的说明告诉用户，不要马上重派，也不要点名别的账号再试。
-state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。"""
+state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。""".replace("@WAIT@", WAIT_COMMAND)
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
@@ -53,8 +65,8 @@ TOOLS = [
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
         "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间；一般不用传，高思考强度的任务常要 10～20 分钟。到时限时 Gemini 还在做会继续等，最多再等同样长的时间"},
     }, ("dir", "background", "goal", "scope", "acceptance")),
-    _tool("wait", "等待任务结束，最多 timeout_sec 秒；还没结束就返回当前进度，再次调用即可。", {
-        "task_id": _STR, "timeout_sec": {"type": "number", "description": "默认 45，最大 600"}}, ("task_id",)),
+    _tool("wait", "等待任务结束，最多 timeout_sec 秒；还没结束就返回当前进度，再次调用即可。result 是摘要，全文在 result_path，有疑点才去看。", {
+        "task_id": {**_STR, "description": "可用逗号写几个，全部结束或有一个要用户处理时返回"}, "timeout_sec": {"type": "number", "description": "默认 45，最大 600"}}, ("task_id",)),
     _tool("followup", "在任务原来的 Gemini 对话里追问或要求返工。任务结束后才能用。", {
         "task_id": _STR, "text": {**_STR, "description": "具体要改什么、为什么、怎样算好"},
         "files": {**_LIST, "description": "附上当前内容的文件"}, "checks": {**_LIST, "description": "替换原来的验收命令"}}, ("task_id", "text")),
@@ -99,24 +111,59 @@ def check_arguments(name: str, a: dict) -> dict:
     return a
 
 
+def _lean(out: dict, result: bool = True) -> dict:
+    """A task as the caller needs it. It asks many times, and every answer stays in its context."""
+    if "state" not in out:
+        return out
+    active = out["state"] in ACTIVE
+    keep = ["task_id", "title", "state", "error", "action_required", "duplicate", "note", "warnings", "skipped_accounts", "recent_events"]
+    keep += [] if out["state"] == NEEDS_HUMAN else ["message"]
+    keep += ["elapsed_sec"] if active else ["surface", "result_path"] + (["result"] if result else [])
+    return {k: v for k, v in out.items() if k in keep and v not in ("", None)}
+
+
+def _wait(store: Store, task_ids: str, timeout_sec: float) -> dict:
+    ids = list(dict.fromkeys(i.strip() for i in task_ids.split(",") if i.strip()))
+    if not ids:
+        raise BadRequest("缺少参数：task_id")
+    outs = api.wait_all(store, ids, timeout_sec)
+    for out in outs:
+        out.pop("recent_events", None)
+    over = all(o["state"] not in ACTIVE for o in outs)
+    # While some still run this is asked again, so the others tell their result only at the end.
+    return _lean(outs[0]) if len(outs) == 1 else {"tasks": [_lean(o, result=over) for o in outs]}
+
+
+def _lean_accounts(out: dict) -> dict:
+    """The accounts one can choose in full; the others only by why they cannot be used."""
+    rows, others = [], {}
+    for a in out["accounts"]:
+        if a["state"].startswith("可用") or a.get("default") or rank(a["plan"]) > 0:
+            rows.append({k: v for k, v in a.items() if v})
+        else:
+            others.setdefault(a["state"].replace(f"{a['surface']} ", ""), []).append(a["surface"])
+    return {**out, "accounts": rows, **({"others": others} if others else {})}
+
+
 def call_tool(store: Store, name: str, a: dict) -> dict:
     a = check_arguments(name, a)
     if name == "dispatch":
         brief = {k: str(a.get(k) or "") for k in ("background", "goal", "scope", "acceptance", "constraints")}
         rest = {k: a[k] for k in ("title", "files", "allow", "checks", "surface", "mode", "model", "apply", "timeout_min") if a.get(k) is not None}
-        return api.dispatch(store, dir=str(a.get("dir") or ""), brief=brief, **rest)
+        return _lean(api.dispatch(store, dir=str(a.get("dir") or ""), brief=brief, **rest))
     if name == "wait":
-        return api.wait(store, a["task_id"], min(600.0, float(a.get("timeout_sec", 45))))
+        return _wait(store, a["task_id"], min(600.0, float(a.get("timeout_sec", 45))))
     if name == "followup":
-        return api.followup(store, a["task_id"], a["text"], files=a.get("files"), checks=a.get("checks"))
+        return _lean(api.followup(store, a["task_id"], a["text"], files=a.get("files"), checks=a.get("checks")))
     if name == "status":
-        return api.status(store, a.get("task_id") or None)
+        out = api.status(store, a.get("task_id") or None)
+        return _lean(out) if "state" in out else {"tasks": [_lean(t) for t in out["tasks"]]}
     if name == "cancel":
-        return api.cancel(store, a["task_id"])
+        return _lean(api.cancel(store, a["task_id"]))
     if name == "revert":
         return api.revert(store, a["task_id"])
     if name == "accounts":
-        return api.list_accounts(store, bool(a.get("rescan")), a.get("enable"), a.get("disable"))
+        return _lean_accounts(api.list_accounts(store, bool(a.get("rescan")), a.get("enable"), a.get("disable")))
     if name == "settings":
         return api.settings(store, **a)
     if name == "check":
@@ -169,7 +216,7 @@ class Server:
             result, failed = {"error": exc.code, "message": str(exc)}, True
         except Exception as exc:
             result, failed = {"error": "internal", "message": f"{type(exc).__name__}: {exc}"}, True
-        self.reply(msg_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=1)}], "isError": failed})
+        self.reply(msg_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}], "isError": failed})
 
 
 def serve() -> int:

@@ -120,8 +120,32 @@ def delivery(round_no: int, apply: bool = True) -> str:
 状态：部分完成
 状态：做不了
 
-下面写清楚：做成了什么、改了哪些文件和原因、怎么对应验收标准、还剩什么、有什么要我决定。
+接着写「## 摘要」，300 字以内：结论、要我决定的事、没做完的，查到的关键事实也放这里。派活的一方通常只看这一段。
+再往下写细节：改了哪些文件和原因、怎么对应验收标准。已经写进项目文件的内容不要在这里重抄。
 """
+
+
+# Headings of what is added to a report here, not by Gemini. A digest keeps these.
+ADDED = ("本地验收", "思考强度", "改动文件", "没有带回项目的改动", "说好只出方案，但这些文件变了", "范围之外也有文件变了", "没能恢复的文件")
+
+
+def digest(result: str, words: int = 1000, own: int = 1500) -> str:
+    """What the caller reads of a result: the beginning of Gemini's report, and what was found here. All of it if it is short.
+
+    The caller keeps every word of it in its context to the end of its conversation; the whole text is a file.
+    """
+    result = re.sub(r"\n+DONE\s*$", "", result).strip()
+    if len(result) <= words + 500:
+        return result
+    theirs, ours = [], []
+    for part in re.split(r"(?m)^(?=## )", result):
+        heading = part.split("\n", 1)[0][3:].strip() if part.startswith("## ") else ""
+        (ours if heading in ADDED else theirs).append(part.strip())
+    text = "\n\n".join(p for p in theirs if p)
+    if len(text) > words:
+        text = text[:words].rstrip() + f"……（报告共 {len(text)} 字，这里只有开头，其余见 result_path）"
+    # The end of a failed check says what failed.
+    return "\n\n".join([text] + [p if len(p) <= own else f"{p[:own // 3].rstrip()}\n……\n{p[-own * 2 // 3:].lstrip()}" for p in ours])
 
 
 def report_status(text: str) -> str:
@@ -211,11 +235,11 @@ When the work is finished, also add the report, written in the language of the b
 ````text
 @@report
 status: ok | partial | blocked
-结果: what was achieved
-改动: files changed and why
-验证: how this meets the acceptance criteria
+结果: what was achieved and the key facts found, in at most 300 words
 没做完: anything left, or 无
 要我接手: decisions the caller must take, or 无
+改动: files changed and why
+验证: how this meets the acceptance criteria
 @@end
 ````
 """

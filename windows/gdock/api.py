@@ -14,7 +14,7 @@ from pathlib import Path
 from . import accounts, engine, gemini
 from .bridge import BRIDGE_EXE
 from .errors import BadRequest, GdockError
-from .protocol import check_brief, first_message, folder_file, folder_message, next_message, render_brief, task_title
+from .protocol import check_brief, digest, first_message, folder_file, folder_message, next_message, render_brief, task_title
 from .store import ACTIVE, AUTO, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
 from .workspace import TASK_ROOT, Workspace
 
@@ -235,7 +235,7 @@ def summary(store: Store, task: dict, full: bool = False) -> dict:
         result = Path(task["task_dir"]) / "result.md"
         out["result_path"] = str(result)
         if full and result.exists():
-            out["result"] = result.read_text("utf-8")[:20_000]
+            out["result"] = digest(result.read_text("utf-8"))
     elif full:
         out["recent_events"] = [f"{time.strftime('%H:%M:%S', time.localtime(ts))} {text}" for ts, text in store.events(task["task_id"], 6)]
     if task["state"] == NEEDS_HUMAN:
@@ -252,15 +252,20 @@ def status(store: Store, task_id: str | None = None, worker=start_worker) -> dic
 
 def wait(store: Store, task_id: str, timeout_sec: float = 45, worker=start_worker) -> dict:
     """Block until the task ends, needs the person, or the time is up."""
+    return wait_all(store, [task_id], timeout_sec, worker)[0]
+
+
+def wait_all(store: Store, task_ids: list[str], timeout_sec: float = 45, worker=start_worker) -> list[dict]:
+    """The same for several tasks: until all have ended, or one needs the person."""
     end = time.monotonic() + max(0.0, timeout_sec)
     swept = 0.0
     while True:
         if time.monotonic() - swept > 10:
             swept = time.monotonic()
             sweep(store, worker)
-        task = ensure_worker(store, _need(store, task_id), worker)
-        if task["state"] not in ACTIVE or task["state"] == NEEDS_HUMAN or time.monotonic() >= end:
-            return summary(store, task, full=True)
+        tasks = [ensure_worker(store, _need(store, i), worker) for i in task_ids]
+        if all(t["state"] not in ACTIVE for t in tasks) or any(t["state"] == NEEDS_HUMAN for t in tasks) or time.monotonic() >= end:
+            return [summary(store, t, full=True) for t in tasks]
         time.sleep(0.5)
 
 

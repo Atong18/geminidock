@@ -44,6 +44,15 @@ cd geminidock\windows
 
 首次调用时宿主可能询问是否允许运行该工具，确认允许即可。Gemini 看不到你与主 Agent 的对话历史，背景、目标、范围和验收标准全部由主 Agent 整理进任务书（缺项或出现「如上所述」「刚才提到的」等指代词会被拦截提醒），要求写得越明确，执行结果越准确。
 
+### 让主 Agent 的对话保持干净
+
+主 Agent 的上下文主要不是被 geminidock 的返回占满的，而是派完活以后自己又把同一件事做了一遍、把成品整篇读回来，或者反复查进度。geminidock 从两头控制：
+
+- **返回得少**：等待时只给一句进度，结束时只给摘要、验收结果和改动文件，完整报告留在 `result_path`。
+- **说明里写明分工**：查资料、读大文件、写成稿、改代码都交给 Gemini；等待时在后台运行 `geminidock.py wait <task_id> …`，做完再被叫醒，不轮询；验收写成 `checks` 由本机跑，要改用 `followup`。
+
+一条对话里已经堆了很多内容时，下一件不相关的活换一条新对话再派。
+
 ### 会话自动改名
 
 每个任务都有一个任务名（`title`），主 Agent 未指定时自动截取目标的第一句话（最长 30 字）。发出的消息以任务名开头，例如「修复购物车合计（任务 0102-030405-a1b2c3-1）：帮我改一下这个项目……」。Gemini 完成首轮回复后，程序会将该条对话重命名为任务名，方便在侧边栏区分。每条对话只重命名一次，之后你手动修改的名称不会被覆盖。
@@ -206,7 +215,7 @@ web:Default       Free    ef***@gmail.com  模型 Auto  可用
 | MCP 工具 | 参数（粗体为必填） | 用途 |
 | :--- | :--- | :--- |
 | `dispatch` | **`dir`**, **`background`**, **`goal`**, **`scope`**, **`acceptance`**, `title`, `constraints`, `files`, `allow`, `checks`, `surface`, `mode`, `model`, `apply`, `timeout_min` | 派发新任务并立即返回 `task_id`。缺少四项必填任务书内容会被退回；`mode` 可选 `task`（默认）或 `chat`；`apply=false` 只存提案不改项目；`timeout_min` 默认 `40` 分钟，到时限时 Gemini 还在做会继续等，最多再等同样长的时间 |
-| `wait` | **`task_id`**, `timeout_sec` | 等待任务结束或进入 `needs_human`，单次默认等待 `45` 秒（最大 `600` 秒）；未结束时返回当前进度，再次调用即可 |
+| `wait` | **`task_id`**, `timeout_sec` | 等待任务结束或进入 `needs_human`，`task_id` 可用逗号写几个；单次默认等待 `45` 秒（最大 `600` 秒），未结束时返回当前进度，再次调用即可。`result` 是摘要，全文在 `result_path` |
 | `status` | `task_id` | 查看指定任务的详细进度与结果路径；不填 `task_id` 则列出最近 `10` 个任务 |
 | `followup` | **`task_id`**, **`text`**, `files`, `checks` | 任务结束后，在原 Gemini 对话里追问或要求返工；可附带最新文件或替换验收命令 |
 | `cancel` | **`task_id`** | 取消任务并停止 Gemini 生成；已完整写入的轮次保留（写到一半的撤回），可用 `revert` 撤销 |
@@ -231,7 +240,7 @@ web:Default       Free    ef***@gmail.com  模型 Auto  可用
 | `template` | 无 | 打印标准任务书 Markdown 模板 |
 | `dispatch` | `--dir DIR` `--brief FILE\|-` `[--file GLOB]` `[--allow GLOB]` `[--check CMD]` `[--surface SURFACE]` `[--title TITLE]` `[--mode task\|chat]` `[--model MODEL]` `[--timeout MIN]` `[--no-apply]` `[--no-wait]` | 派发新任务（`--file` / `--allow` / `--check` 可重复；默认前台等待完成，加 `--no-wait` 立即返回） |
 | `followup` | `<task_id>` `<text \| @file>` `[--file GLOB]` `[--check CMD]` `[--no-wait]` | 在原对话追问或返工，`@文件名` 表示从文件读取追问内容 |
-| `wait` | `<task_id>` | 在终端持续跟踪任务进度直至结束或需要人工处理 |
+| `wait` | `<task_id> [<task_id> …]` | 等这些任务全部结束，或有一个需要人工处理。在终端里显示进度；由 Agent 在后台运行时只输出结果摘要 |
 | `status` | `[task_id]` | 打印单个任务或最近 10 个任务的 JSON 状态 |
 | `cancel` | `<task_id>` | 取消正在排队或运行的任务 |
 | `revert` | `<task_id>` | 撤销已完成或已取消任务写入的文件改动 |

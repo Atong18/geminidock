@@ -24,12 +24,12 @@ atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 os.environ["GEMINIDOCK_STATE_DIR"] = tempfile.mkdtemp(prefix="gdock-test-state-")
 
 from fake_gemini import REPORT, FakeBridge, FakeGemini, NewGemini, block, done  # noqa: E402
-from gdock import accounts, api, engine, folders, gemini, mcp, menu, setup, store, workspace  # noqa: E402
+from gdock import accounts, api, cli, engine, folders, gemini, mcp, menu, protocol, setup, store, workspace  # noqa: E402
 from gdock.bridge import Bridge, BridgeDead  # noqa: E402
 from gdock.errors import AccountChanged, BadRequest, GdockError, LeaseLost  # noqa: E402
 from gdock.page import decode_code, read_page  # noqa: E402
 from gdock.protocol import check_brief, folder_message, parse_answer, parse_brief, whose  # noqa: E402
-from gdock.store import LEASE_SECONDS, Store  # noqa: E402
+from gdock.store import ACTIVE, LEASE_SECONDS, Store  # noqa: E402
 from gdock.workspace import Workspace, matches  # noqa: E402
 
 REAL_READY = gemini.Ui.ready
@@ -292,6 +292,15 @@ class ProtocolTests(unittest.TestCase):
         parsed = parse_brief("# 背景\nb\n## 目标：\ng\n## 修改范围与约束\ns\n## Acceptance criteria\na\n## 其他\nz\n")
         self.assertEqual([parsed[k] for k in ("background", "goal", "scope", "acceptance")], ["b", "g", "s", "a"])
         self.assertIn("z", parsed["constraints"])
+
+    def test_a_long_report_is_cut_but_not_what_was_found_here(self):
+        short = "状态: done\n\n状态：完成\n\n做好了\n\nDONE\n"
+        self.assertEqual(protocol.digest(short), "状态: done\n\n状态：完成\n\n做好了")
+        text = protocol.digest("状态: failed\n\n状态：完成\n\n## 摘要\n要你决定：用甲还是乙\n\n## 细节\n" + "很长的经过" * 2000
+                               + "\n\n## 本地验收\n- 没通过：`t`\n\n" + "x" * 5000 + "AssertionError: 最后一行\n\n## 思考强度\n这次没能用高档\n\n## 改动文件\n- a.py\n\nDONE\n")
+        for part in ("要你决定：用甲还是乙", "没通过：`t`", "AssertionError: 最后一行", "没能用高档", "- a.py", "result_path"):
+            self.assertIn(part, text)
+        self.assertLess(len(text), 3000)
 
     def test_cut_off_block_is_reported(self):
         ans = parse_answer([("code", "@@file: a.py\nx = 1"), ("text", "GDOCK-DONE t#1")], "t", 1)
@@ -3286,6 +3295,56 @@ class SetupTests(unittest.TestCase):
         for old in ('mcp_servers = { geminidock = { command = "x" } }\n', 'mcp_servers = { other = { command = "x" } }\n', 'broken = \n', 'mcp_servers.geminidock.command = "x"\n'):
             with self.assertRaises(GdockError):
                 setup._codex(old, self.E)
+
+
+class SmallAnswerTests(TaskCase):
+    """Everything a caller gets back stays in its context, so it gets no more than it needs."""
+
+    def tasks(self, *states):
+        ids = []
+        for n, state in enumerate(states):
+            root = self.project()
+            out = api.dispatch(self.store, dir=str(root), brief=BRIEF, title=f"第 {n} 件", surface="app", worker=lambda t: None)
+            self.store.update(out["task_id"], state=state, message="说明" + state, heartbeat=time.time() + 600, finished=0 if state in ACTIVE else time.time())
+            (root / ".gemini-task" / out["task_id"] / "result.md").write_text(f"状态: {state}\n\n第 {n} 份结果\n\nDONE\n", "utf-8")
+            ids.append(out["task_id"])
+        return ids
+
+    def test_waiting_for_several_tasks(self):
+        a, b = self.tasks("done", "running")
+        out = mcp.call_tool(self.store, "wait", {"task_id": f"{a}, {b}", "timeout_sec": 0})["tasks"]
+        self.assertEqual([t["state"] for t in out], ["done", "running"])
+        self.assertNotIn("第 0 份结果", str(out))  # it will be asked again
+        threading.Timer(0.8, lambda: self.store.update(b, state="done", finished=time.time())).start()
+        out = mcp.call_tool(self.store, "wait", {"task_id": f"{a},{b}", "timeout_sec": 20})["tasks"]
+        self.assertEqual(["份结果" in t["result"] for t in out], [True, True])
+
+    def test_one_that_needs_the_person_ends_the_wait(self):
+        ids = self.tasks("running", "needs_human")
+        start = time.monotonic()
+        out = mcp.call_tool(self.store, "wait", {"task_id": ",".join(ids), "timeout_sec": 20})["tasks"]
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(out[1]["action_required"], "说明needs_human")
+
+    def test_progress_is_a_few_words(self):
+        one, = self.tasks("running")
+        out = mcp.call_tool(self.store, "wait", {"task_id": one, "timeout_sec": 0})
+        self.assertEqual(set(out), {"task_id", "title", "state", "message", "elapsed_sec"})
+        with self.assertRaises(BadRequest):
+            mcp.call_tool(self.store, "wait", {"task_id": " , "})
+
+    def test_the_command_line_tells_an_agent_only_the_outcome(self):
+        ids = self.tasks("done", "failed")
+        with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()) as aside:
+            code = cli.follow(self.store, ids)
+        self.assertEqual((code, len(said.getvalue().split("\n"))), (16, 3))
+        self.assertIn("第 0 份结果", aside.getvalue())
+        self.assertNotIn("[", aside.getvalue())
+
+    def test_accounts_that_cannot_be_used_are_one_line(self):
+        row = lambda s, plan, state: {"surface": s, "plan": plan, "account": "a", "model": "", "state": state, "running": 0}  # noqa: E731
+        out = mcp._lean_accounts({"accounts": [row("app", "Pro", "可用"), row("web:A", "Ultra", "设置成只用桌面应用"), row("web:B", "Free", "免费账号，不使用"), row("web:C", "Free", "免费账号，不使用")]})
+        self.assertEqual(([a["surface"] for a in out["accounts"]], out["others"]), (["app", "web:A"], {"免费账号，不使用": ["web:B", "web:C"]}))
 
 
 class McpTests(unittest.TestCase):
