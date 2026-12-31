@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--together", choices=["on", "off"], help="几个账号能不能同时跑任务，默认不能")
     se.add_argument("--model", help="默认模型，可用逗号写备选顺序；auto 恢复原样")
     se.add_argument("--free", choices=["on", "off"], help="是否使用免费账号")
+    se.add_argument("--remote", choices=["on", "off"], help="Gemini 要在联网的远程电脑上运行代码时，是否自动同意，默认每次等你点")
     th = sub.add_parser("thinking", help="桌面端任务模式的思考强度：on 解锁低中高三档并默认用高，off 还原")
     th.add_argument("action", choices=["status", "on", "off"])
     th.add_argument("--backup-dir", help="原始文件的备份不在默认位置时指明")
@@ -131,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd in (None, "menu", "use", "settings"):
             from . import menu
             if a.cmd in ("use", "settings"):
-                asked = {"default": a.account} if a.cmd == "use" else {k: getattr(a, k) for k in ("default", "where", "rotate", "model", "parallel")} | {k: None if getattr(a, k) is None else getattr(a, k) == "on" for k in ("free", "together")}
+                asked = {"default": a.account} if a.cmd == "use" else {k: getattr(a, k) for k in ("default", "where", "rotate", "model", "parallel")} | {k: None if getattr(a, k) is None else getattr(a, k) == "on" for k in ("free", "together", "remote")}
                 api.settings(store, **asked)
             elif menu.interactive():
                 menu.open_menu(store)

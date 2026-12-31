@@ -2181,7 +2181,7 @@ class AccountTests(TaskCase):
         self.assertIn("就绪 · 当前使用 ", screens[-2])
         screens.clear()
         self.assertEqual(press("2", R, D, L, D, D, R, D, OK, D, R, ESC),
-                         {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "parallel": 5, "models": ["Carbon"], "free": True})
+                         {"default": "web:Profile 1", "account": _account("p1"), "where": "app-first", "rotate": "only", "together": True, "parallel": 5, "models": ["Carbon"], "free": True, "remote": False})
         plain = menu._STYLE.sub("", screens[-2])
         for shown in (
             "GeminiDock",
@@ -2192,6 +2192,7 @@ class AccountTests(TaskCase):
             "同时任务    1 个  2 个  3 个  [5 个]  8 个",
             "默认模型    Carbon/Neon  [仅 Carbon]  仅 Neon  仅 Helium",
             "免费账号    禁用  [允许]",
+            "远程运行    [每次询问]  自动同意",
             "账号开关    已启用 4 个",
             "重新扫描",
             "退出",
@@ -2200,7 +2201,7 @@ class AccountTests(TaskCase):
             self.assertIn(shown, plain)
         self.assertEqual(menu.fields(self.store)[0].line(30), "[桌面优先]  ←→ 还有 3 个可选")
         self.assertIn("不可用：", plain)  # only an account that needs the extension
-        press("8", OK, D, OK, ESC, U, D, ESC)
+        press("9", OK, D, OK, ESC, U, D, ESC)
         self.assertEqual(len(accounts.view(self.store).off), 1)
         self.assertIn("已启用 3 个，已停用 1 个", menu._STYLE.sub("", screens[-2]))
         for screen in screens:
@@ -3345,6 +3346,52 @@ class SmallAnswerTests(TaskCase):
         row = lambda s, plan, state: {"surface": s, "plan": plan, "account": "a", "model": "", "state": state, "running": 0}  # noqa: E731
         out = mcp._lean_accounts({"accounts": [row("app", "Pro", "可用"), row("web:A", "Ultra", "设置成只用桌面应用"), row("web:B", "Free", "免费账号，不使用"), row("web:C", "Free", "免费账号，不使用")]})
         self.assertEqual(([a["surface"] for a in out["accounts"]], out["others"]), (["app", "web:A"], {"免费账号，不使用": ["web:B", "web:C"]}))
+
+
+class RemoteTests(TaskCase):
+    """The card before Gemini runs code on Google's remote computer, as seen on 31 December 2026."""
+
+    def test_agreed_to_when_the_person_chose_that(self):
+        accounts.set_prefs(self.store, remote=True)
+        page = FakeGemini(lambda msg, cid: f"{REPORT}\n{done(msg)}", busy_polls=3)
+        page.asks = 2
+        _, out = self.run_task(page)
+        self.assertEqual((out["state"], page.allowed, len(page.sent), page.flashed), ("done", ["在此对话中允许"] * 2, 1, 0))
+
+    def test_otherwise_the_person_is_asked(self):
+        page = FakeGemini(lambda msg, cid: f"{REPORT}\n{done(msg)}")
+        page.asks = 1
+        root = self.project()
+        out = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=self.start(page), surface="app", files=["a.py"], title="算一下")
+        out = api.wait(self.store, out["task_id"], 40)
+        self.assertEqual((out["state"], page.allowed, len(page.sent)), ("needs_human", [], 1))
+        self.assertIn("「算一下」", json.dumps(out, ensure_ascii=False))
+        with page.lock:
+            page.items()
+            page.bridge().call("invoke", i=next(i for i, a in page.map.items() if a == ("allow", "允许一次")))
+        end = time.time() + 20
+        while self.store.get(out["task_id"])["state"] in ACTIVE and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual((self.store.get(out["task_id"])["state"], len(page.sent)), ("done", 1))
+
+    def test_only_this_card_and_only_in_our_conversations(self):
+        def look(said, asks, *after, **button):
+            items = [("text", said, "screen-reader-user-query-label"), ("text", "Gemini said", "screen-reader-model-response-label"), ("group", "", "gem-banner-container"),
+                     ("text", asks, "header-text"), ("button", "Allow once", ""), ("button", "Allow for this chat", ""), *after]
+            return read_page([{"i": n, "type": k, "name": name, "cls": cls, **(button if k == "button" else {})} for n, (k, name, cls) in enumerate(items)])
+        ours, asks = "You said 任务 0101-000000-abcdef-1：看 brief.md", "Let Gemini run this task on a remote computer with network access?"
+        page = look(ours, asks)
+        self.assertEqual((page.remote, page.remote_allow), (("0101-000000-abcdef", 1), 5))
+        for other in (look("You said hello", asks), look(ours, "Allow Gemini to delete these files?"), look(ours, asks, disabled=True)):
+            self.assertEqual((other.remote, other.remote_allow), (None, None))
+        after = look(ours, asks, ("text", "You said Allow for this chat", "screen-reader-user-query-label"), ("text", "Gemini said", "screen-reader-model-response-label"), ("text", "好了", ""))
+        self.assertEqual((after.remote, after.foreign_turn_last, len(after.turns)), (None, False, 1))  # not a conversation of the person's
+        self.assertIn("好了", after.turns[0].text())
+        self.assertTrue(look(ours, asks, ("text", "You said 顺便问一下", "screen-reader-user-query-label")).foreign_turn_last)
+
+    def test_an_agent_cannot_choose_it(self):
+        with self.assertRaises(BadRequest):
+            mcp.check_arguments("settings", {"remote": True})
 
 
 class McpTests(unittest.TestCase):

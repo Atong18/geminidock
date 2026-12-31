@@ -95,6 +95,8 @@ def fields(store: Store) -> list[Field]:
     rotate += [("first", "故障时换", "优先用所选账号，不可用时换其他账号" if p["default"] else "高套餐优先，不可用时换其他账号"),
                ("turns", "多号轮换", "在可用账号间轮换（易触发平台多号风控）")]
     free = [(False, "禁用", "仅使用付费账号"), (True, "允许", "无可用付费账号时允许使用免费账号")]
+    remote = [(False, "每次询问", "Gemini 要在联网的远程电脑上运行代码时，等你点允许"),
+              (True, "自动同意", "自动点「在此对话中允许」，只限 geminidock 发起的对话；项目内容可能被带到能联网的电脑上")]
     out = []
     for name, label, choices, value in (
             ("where", "运行位置", [("web", "仅网页", "在浏览器独立窗口运行，不占用桌面端"), ("app", "仅桌面端", "使用 Gemini 桌面端当前登录的账号"),
@@ -105,7 +107,8 @@ def fields(store: Store) -> list[Field]:
             ("parallel", "同时任务", [(n, f"{n} 个", "桌面端一次只跑一个任务，其余排队" if n == 1 else f"桌面端同一账号最多同时跑 {n} 个任务（官方上限 {accounts.MOST_PARALLEL} 个）")
                                   for n in sorted({1, 2, 3, 5, 8, p["parallel"]})], p["parallel"]),
             ("models", "默认模型", models, now),
-            ("free", "免费账号", free[1:] if accounts.ALLOW_FREE else free, accounts.view(store).free())):
+            ("free", "免费账号", free[1:] if accounts.ALLOW_FREE else free, accounts.view(store).free()),
+            ("remote", "远程运行", remote, p["remote"])):
         out.append(Field(name, label, choices, next((n for n, c in enumerate(choices) if c[0] == value), 0)))
     return out
 

@@ -56,6 +56,7 @@ class FakeGemini:
         self.dialog_buttons = []  # names of buttons in `dialog`
         self.answer_given = None
         self.flashed = 0
+        self.asks, self.allowed = 0, []  # how often it first asks to use the remote computer; the buttons that were pressed
         self.map = {}
 
     def bridge(self):
@@ -101,10 +102,19 @@ class FakeGemini:
         if self.pending:
             add("text", "你说 " + self.pending[:100], cls="cdk-visually-hidden screen-reader-user-query-label")
         for n, turn in enumerate(self.conversations.get(self.current, [])):
-            text, reply, left = turn
+            text, reply, left = turn[:3]  # a fourth part: the card it ended with was answered
             add("text", "你说 " + text[:100], cls="cdk-visually-hidden screen-reader-user-query-label")
             add("text", text, cls="")
             add("text", "Gemini 说", cls="cdk-visually-hidden screen-reader-model-response-label")
+            waits = self.asks and n == len(self.conversations[self.current]) - 1
+            if waits or turn[3:]:  # as of 31 December 2026
+                add("text", "Let Gemini run this task on a remote computer with network access?")
+                add("group", cls="gem-banner-container ng-star-inserted")
+                add("text", "Let Gemini run this task on a remote computer with network access?", cls="header-text gds-body-m ng-star-inserted")
+                add("text", "python3 - << 'EOF'")
+                for button in ("不允许", "允许一次", "在此对话中允许"):
+                    add("button", button, ("allow", button), cls="mdc-button", **({} if waits else {"disabled": True}))
+                continue
             if left > 0:
                 busy = True
                 turn[2] -= 1
@@ -430,6 +440,12 @@ class FakeBridge:
                 page.thinking, page.picker, page.levels_open = action[1], False, False
             elif isinstance(action, tuple) and action[0] == "dialog":
                 page.dialog, page.dialog_buttons, page.answer_given = "", [], action[1]
+            elif isinstance(action, tuple) and action[0] == "allow":
+                turns = page.conversations[page.current]
+                turns.append(["Allow for this chat" if action[1] == "在此对话中允许" else action[1], turns[-1][1], page.busy_polls])
+                turns[-2].append("answered")
+                page.asks -= 1
+                page.allowed.append(action[1])
             elif action == "not-now":
                 page.offer = False
             elif action == "upgrade":

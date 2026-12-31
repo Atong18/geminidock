@@ -26,7 +26,7 @@ YIELD_FOR = 180.0  # how long new tasks keep out of a window the person was seen
 
 # What the person chose. `default` is a window and `account` who was signed in there at that time: it is the
 # account that counts, so its other windows do too, and the same window does not once someone else signs in.
-PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "parallel": 3, "models": [], "free": False}
+PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "parallel": 3, "models": [], "free": False, "remote": False}
 WHERE = {"auto": "网页优先，没有网页可用再用桌面应用", "app-first": "桌面应用优先，再用网页", "web": "只用网页", "app": "只用桌面应用"}
 ROTATE = {"first": "默认账号优先，用不了才换别的", "turns": "所有可用账号轮流（容易被 Google 当成多号刷量）", "only": "只用默认账号"}
 MOST_PARALLEL = 15  # Google lets one account have this many tasks at work, https://support.google.com/gemini/answer/17094507

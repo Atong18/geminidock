@@ -40,6 +40,13 @@ UPGRADE = re.compile(r"^(?:upgrade|升级|升級)", re.I)
 CONSENT = re.compile(r"Hand off tasks to Gemini|Works on your behalf|把任务交给 Gemini|代表你执行|代你执行", re.I)
 WELCOME = re.compile(r"^Let.s get started|^开始使用 Gemini|^欢迎使用", re.I)
 THINKING = re.compile(r"^(思考等级|思考等級|思考程度|Thinking level)", re.I)
+# The card in an answer before Gemini runs code on Google's remote computer, as seen on 31 December 2026. The buttons were
+# in Chinese and the question in English; a Chinese question has not been seen yet.
+REMOTE = re.compile(r"^(?:Let|Allow) Gemini (?:to )?run this task on a remote computer|Gemini.{0,40}(?:远程|遠端)(?:计算机|电脑|電腦)", re.I)
+ALLOW_CHAT = _names("在此对话中允许", "Allow for this chat", "在此對話中允許", "在這個對話中允許")
+ALLOW_ONCE = _names("允许一次", "Allow once", "允許一次")
+# What the app then sends in the person's name. It belongs to the message that led to the card.
+_CARD_ANSWER = re.compile(r"^(?:You said|你说|您说|你說|您說)?\s*[:：]?\s*(?:Allow for this chat|Allow once|Don.t allow|在此对话中允许|允许一次|不允许|在此對話中允許|在這個對話中允許|允許一次|不允許)\s*$", re.I)
 SIGN_IN = _names("登录", "Sign in", "登入")
 
 # The new layout names the group around every message: "You", "Gemini", "You (turn 2)".
@@ -98,6 +105,8 @@ class Page:
     rename_cancel: int | None = None  # the "Cancel" button of the dialog that renames a conversation
     stop_yes: int | None = None  # the buttons of the question whether to really stop Gemini
     stop_no: int | None = None
+    remote: tuple[str, int] | None = None  # the message of ours for which Gemini asks to use the remote computer, unanswered
+    remote_allow: int | None = None  # the button that agrees to it, for this conversation if there is a choice
     takes_files: bool = False  # the extension is new enough to attach a file
     attached: dict[str, int] = field(default_factory=dict)  # files of ours in the input box -> the button that removes them
     foreign_file: bool = False  # the person put a file there
@@ -242,6 +251,7 @@ def read_page(items: list[dict]) -> Page:
     island = any("route-island-host" in o.get("cls", "") or o.get("aid", "").startswith("base-ui-") for o in items)
     in_box = False  # new layout: among the files in the input box
     renaming, any_button = False, None
+    card = ""  # the card in an answer: "open", then "remote" if it is about the remote computer
     status_line, member, overlay, thinking, upsell_unbounded = "", False, False, False, False
     upsell_rects: list[tuple[int, int, int, int]] = []
     sidebar_rects: list[tuple[int, int, int, int]] = []
@@ -262,6 +272,13 @@ def read_page(items: list[dict]) -> Page:
             page.progress = []
         elif kind in ("text", "button") and name.strip():
             page.progress.append(name.strip())
+
+        if "gem-banner-container" in cls or "screen-reader-user-query-label" in cls:  # a message after a card means it was answered
+            card, page.remote, page.remote_allow = "open" if "gem-banner-container" in cls else "", None, None
+        elif card == "open" and kind == "text" and "header-text" in cls:
+            card = "remote" if REMOTE.search(name.strip()) else ""
+        elif card == "remote" and kind == "button" and usable and current is not None and (label in ALLOW_CHAT or label in ALLOW_ONCE and page.remote_allow is None):
+            page.remote, page.remote_allow = (current.task_id, current.round), i
 
         if kind == "document":
             value = o.get("value", "")
@@ -473,6 +490,9 @@ def read_page(items: list[dict]) -> Page:
         if "screen-reader-user-query-label" in cls:
             m = whose(name)
             in_reply, asking = False, m is None  # the label only has the beginning of the message
+            if m is None and current is not None and _CARD_ANSWER.match(name.strip()):
+                asking = False
+                continue
             if m:
                 current = Turn(*m)
                 page.turns.append(current)

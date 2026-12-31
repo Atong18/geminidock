@@ -642,6 +642,9 @@ class Worker:
             if pause:
                 pass
             else:
+                if page.remote == (self.id, n):
+                    self._remote(ui, page)
+                    return
                 if not page.generating:
                     page = ui.until(lambda p: p.generating or self._is_done(p, n), 1.5) or ui.read()
                 if page.conv_id != conv_id:
@@ -711,6 +714,21 @@ class Worker:
             return
         elapsed = time.time() - started
         self.sleep((3 if elapsed < 60 else 6 if elapsed < 300 else 12) + (3 if crowded else 0))
+
+    def _remote(self, ui, page) -> None:
+        """Gemini wants to run code on Google's remote computer, which has network access. Agreed to only if the person
+        chose that in the settings, and then for this one conversation."""
+        if not accounts.view(self.store).prefs["remote"]:
+            ui.flash()
+            raise NeedsHuman(f"Gemini 要在能联网的远程电脑上运行代码，等你同意。请在 Gemini 里打开「{self.task()['options'].get('title') or self.id}」这条对话，选允许或不允许，任务会自动继续。"
+                             "想以后自动同意，运行 geminidock settings --remote on")
+        if ui.in_use():
+            raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
+        ui.bridge.call("invoke", i=page.remote_allow)
+        if ui.until(lambda p: p.conv_id == page.conv_id and p.remote is None, 10) is None:
+            raise WindowUnavailable("点了允许，但 Gemini 的授权框还在")
+        self.count("idle", reset=True)
+        self.say("Gemini 要用能联网的远程电脑运行代码，已按你的设置同意，只限这段对话")
 
     def report(self, n: int) -> str:
         """What Gemini wrote about a round it did in the folder, '' if there is nothing yet."""

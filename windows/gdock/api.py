@@ -312,9 +312,9 @@ def check(store: Store, surface: str = "auto") -> dict:
 
 
 def settings(store: Store, *, default: str | None = None, where: str | None = None, rotate: str | None = None, together: bool | None = None, model: str | None = None,
-             free: bool | None = None, parallel: int | None = None) -> dict:
+             free: bool | None = None, parallel: int | None = None, remote: bool | None = None) -> dict:
     """What the person chose, after changing what is given. `default` is a surface, or a name or address that `accounts.find` knows."""
-    changes = {k: v for k, v in (("where", where), ("rotate", rotate), ("together", together), ("free", free), ("parallel", parallel)) if v is not None}
+    changes = {k: v for k, v in (("where", where), ("rotate", rotate), ("together", together), ("free", free), ("parallel", parallel), ("remote", remote)) if v is not None}
     if default is not None:
         changes["default"] = "" if default.strip().casefold() in ("", "auto", "自动") else accounts.find(store, default)
     if model is not None:
@@ -323,7 +323,7 @@ def settings(store: Store, *, default: str | None = None, where: str | None = No
         accounts.set_prefs(store, **changes)
     v = accounts.view(store)
     out = {"default": v.prefs["default"] or "auto", "default_account": v.rows.get(v.prefs["default"], {}).get("label", ""), "where": v.prefs["where"], "rotate": v.prefs["rotate"], "together": v.prefs["together"], "parallel": v.prefs["parallel"],
-           "model": ",".join(v.prefs["models"] or gemini.MODELS), "free": v.free(), "next": accounts.next_up(store)}
+           "model": ",".join(v.prefs["models"] or gemini.MODELS), "free": v.free(), "remote": v.prefs["remote"], "next": accounts.next_up(store)}
     note = accounts.default_trouble(store)
     return {**out, "note": note} if note else out
 
