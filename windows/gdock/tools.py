@@ -216,8 +216,9 @@ def guard(arg: str, work: Path, project: Path) -> None:
     found = [m.group(0) for m in _LOCAL.finditer(arg)]
     if re.match(r"[\\/](?![\\/])", arg):  # a path on another computer, or one without the drive on this one
         first = re.split(r"[\\/]", arg)[1]
-        if first and first.lower() not in _UNIX and os.path.isdir(os.sep + first):
-            found.append(arg)
+        drive = os.path.splitdrive(os.path.abspath(work))[0]  # the tool runs there, this process may be on another one
+        if first and first.lower() not in _UNIX and os.path.isdir(f"{drive}{os.sep}{first}"):
+            found.append(drive + arg)
     elif ".." in re.split(r"[\\/]", arg):
         found.append(str(work / arg))
     for path in found:
