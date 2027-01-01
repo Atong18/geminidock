@@ -31,12 +31,14 @@ Gemini 看不到你和用户的对话，所以 background / goal / scope / accep
 账号默认自动分配：先照用户自己的设置（默认账号、网页还是桌面应用、怎么轮换），再按套餐高低挑空闲的，会避开用户正在用的窗口。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
 账号的问题自己处理，不要停下来让用户挑：提示要重新扫描就调用 accounts(rescan=true) 再派；用户点名的账号用不了，而 accounts 里还有可用的，就不填 surface 直接派，事后说明换成了哪个、为什么。只有用户说过只能用那个账号，或者一个可用的都没有时才问。
 用户说以后默认用哪个账号、只用网页端、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
+Gemini 自己用不了用户的技能和 MCP。这件活要用时，在 dispatch 里写 skills（技能名）和 tools（用户放行过的本机工具，见 settings 返回的 tools），它就能在任务里直接用，不用你代跑。没放行的工具，告诉用户可以运行 geminidock tool 放行，不要替他放行。
 一件活派成一个任务还是拆成几个，由你按情况决定，不用问用户。每个任务是一条单独的对话，判断时看这几点：
 - 几份互不相关、各自又不小，或者放在一起上下文会乱，就拆开，每份的任务书只写它要用的。小活、要改同一个文件的、后一步要用前一步结果的，就放在一个任务里，或者做完再用 followup 接着做。
 - Gemini 在一个任务里会按需要自己开子 agent，但它们只能查资料、起草，写文件的还是那一条对话。所以查得多、写得少的，一个任务就够；要写的东西多，拆成几个任务更合适。开不开、开几个子 agent 由它定，任务书里不用规定。
 拆开时：桌面端默认同时跑 3 个，多的自动排队。同一个项目里的几份要同时跑，每份都要填 allow 且互不重叠（都只审查不改文件的填 apply=false），checks 只查自己那份，否则会一个一个来。几份共用的东西（风格、接口、事实表）先写成文件，用 files 给每一份。先全部 dispatch，再一起等。几份需要通读统一时，再派一个任务去做，不要自己全读一遍。
 error=no_answer 表示 Gemini 一直不回应或只说出错，把 result 里的说明告诉用户，不要马上重派，也不要点名别的账号再试。
-state=needs_human 时，把 action_required 原样告诉用户，用户处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。""".replace("@WAIT@", WAIT_COMMAND)
+任务没有时限。state=running 就是正常，做多久都不要催、不要取消重派、不要去动 Gemini 窗口；断网、服务出错、消息没发出去、中途停下，程序会自己处理。
+state=needs_human 时先看 action_required。你有能在后台操作窗口的工具（如 cua-driver）就先自己解决：只用后台方式，不抢前台和鼠标，看清 Gemini 窗口停在哪里，关掉提示、点重试或打开那条对话。登录、密码、验证码、付费，以及任何授权或同意，都不要替用户点，把 action_required 原样告诉用户。处理后任务会自动继续，继续 wait 即可。不要为同一件事重复 dispatch。""".replace("@WAIT@", WAIT_COMMAND)
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
@@ -63,7 +65,9 @@ TOOLS = [
         "mode": {"type": "string", "enum": ["task", "chat"], "description": "task 为任务模式（默认，思考更久）；chat 为普通对话，适合小活"},
         "model": {**_STR, "description": "指定模型，如 Carbon、Neon、Helium、Hydrogen；可用逗号写备选顺序，如 Carbon,Neon。不填则用用户设置的（默认 Carbon,Neon）"},
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
-        "timeout_min": {"type": "number", "description": "时限（分钟），默认 40，不含等待用户处理的时间；一般不用传，高思考强度的任务常要 10～20 分钟。到时限时 Gemini 还在做会继续等，最多再等同样长的时间"},
+        "skills": {**_LIST, "description": "给 Gemini 用的技能名，如 humanizer。会把技能的说明复制进任务文件夹，Gemini 照着做。只有桌面端任务模式能用"},
+        "tools": {**_LIST, "description": "Gemini 可以调用的本机工具，只能填用户放行过的（见 settings 的 tools）。工具有同名技能时，skills 里也写上"},
+        "timeout_min": {"type": "number", "description": "时限（分钟），默认不限，不要填，除非用户要求。填了也不会打断正在做的 Gemini，只在它已经停下时才结束"},
     }, ("dir", "background", "goal", "scope", "acceptance")),
     _tool("wait", "等待任务结束，最多 timeout_sec 秒；还没结束就返回当前进度，再次调用即可。result 是摘要，全文在 result_path，有疑点才去看。", {
         "task_id": {**_STR, "description": "可用逗号写几个，全部结束或有一个要用户处理时返回"}, "timeout_sec": {"type": "number", "description": "默认 45，最大 600"}}, ("task_id",)),
@@ -149,7 +153,7 @@ def call_tool(store: Store, name: str, a: dict) -> dict:
     a = check_arguments(name, a)
     if name == "dispatch":
         brief = {k: str(a.get(k) or "") for k in ("background", "goal", "scope", "acceptance", "constraints")}
-        rest = {k: a[k] for k in ("title", "files", "allow", "checks", "surface", "mode", "model", "apply", "timeout_min") if a.get(k) is not None}
+        rest = {k: a[k] for k in ("title", "files", "allow", "checks", "surface", "mode", "model", "apply", "timeout_min", "tools", "skills") if a.get(k) is not None}
         return _lean(api.dispatch(store, dir=str(a.get("dir") or ""), brief=brief, **rest))
     if name == "wait":
         return _wait(store, a["task_id"], min(600.0, float(a.get("timeout_sec", 45))))

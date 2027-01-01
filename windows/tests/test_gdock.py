@@ -24,7 +24,7 @@ atexit.register(shutil.rmtree, tempfile.tempdir, ignore_errors=True)
 os.environ["GEMINIDOCK_STATE_DIR"] = tempfile.mkdtemp(prefix="gdock-test-state-")
 
 from fake_gemini import REPORT, FakeBridge, FakeGemini, NewGemini, block, done  # noqa: E402
-from gdock import accounts, api, cli, engine, folders, gemini, mcp, menu, protocol, setup, store, workspace  # noqa: E402
+from gdock import accounts, api, cli, engine, folders, gemini, mcp, menu, protocol, setup, store, tools, workspace  # noqa: E402
 from gdock.bridge import Bridge, BridgeDead  # noqa: E402
 from gdock.errors import AccountChanged, BadRequest, GdockError, LeaseLost  # noqa: E402
 from gdock.page import decode_code, read_page  # noqa: E402
@@ -566,7 +566,8 @@ class TaskCase(unittest.TestCase):
     def setUp(self):
         self.store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")
         patches = [mock.patch.object(Bridge, "call", side_effect=AssertionError("a test must not touch the real desktop")), mock.patch.object(gemini, "app_path", lambda: Path("x")),
-                   mock.patch.object(folders, "available", lambda: False), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready)]
+                   mock.patch.object(folders, "available", lambda: False), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready),
+                   mock.patch.object(engine, "online", lambda: True)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -2891,7 +2892,7 @@ class FolderTests(TaskCase):
             page = self.gemini(self.late(90, lambda folder, n: seen.append(folder)))
             page.busy_polls, page.confirms, page.confirm_late = 10**6, True, 2
             page.on_stop = (lambda: self.edit(2)(seen[0], 1)) if report else None
-            with self.subTest(report=report):
+            with self.subTest(report=report), mock.patch.object(engine, "QUIET", 0.3):  # nothing moved for very long
                 _, out = self.run_task(page, root=self.root, timeout_min=1)
                 self.assertEqual((out["state"], page.stopped, page.confirming), ("done" if report else "timeout", 1, False))
 
@@ -3019,7 +3020,7 @@ class FolderTests(TaskCase):
         with mock.patch.object(engine, "STALL", 0.05), mock.patch.object(gemini.Ui, "stop", side_effect=AssertionError), _short_waits():
             _, out = self.run_task(page, root=self.root)
         self.assertEqual((out["state"], len(page.sent), page.stopped), ("done", 1, 0))
-        self.assertIn("刷新页面", "".join(x for _, x in self.store.events(out["task_id"], 50)))
+        self.assertIn("重新打开对话", "".join(x for _, x in self.store.events(out["task_id"], 50)))
 
     def test_a_cancelled_task_can_still_be_reverted(self):
         def work(folder, n):
@@ -3194,7 +3195,8 @@ class CopyTests(FolderTests):
         page = self.gemini(work)
         page.busy_polls, page.confirms = 10**6, True
         page.on_stop = lambda: self.does({"a.py": "x = 2\n"})(*seen, 1)
-        _, out = self.run_task(page, root=self.root, timeout_min=1)
+        with mock.patch.object(engine, "QUIET", 0.3):
+            _, out = self.run_task(page, root=self.root, timeout_min=1)
         self.assertEqual((out["state"], page.stopped, page.confirming), ("done", 1, False))
         self.assertEqual((self.root / "a.py").read_text(), "x = 2\n")
 
@@ -3346,6 +3348,249 @@ class SmallAnswerTests(TaskCase):
         row = lambda s, plan, state: {"surface": s, "plan": plan, "account": "a", "model": "", "state": state, "running": 0}  # noqa: E731
         out = mcp._lean_accounts({"accounts": [row("app", "Pro", "可用"), row("web:A", "Ultra", "设置成只用桌面应用"), row("web:B", "Free", "免费账号，不使用"), row("web:C", "Free", "免费账号，不使用")]})
         self.assertEqual(([a["surface"] for a in out["accounts"]], out["others"]), (["app", "web:A"], {"免费账号，不使用": ["web:B", "web:C"]}))
+
+
+class LeaveItAloneTests(TaskCase):
+    """Gemini is only disturbed when something is known to be wrong."""
+
+    def events(self, out):
+        return "".join(x for _, x in self.store.events(out["task_id"], 99))
+
+    def test_no_time_limit_and_no_reload_while_it_works(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=40)
+        real = FakeGemini.items
+
+        def items(p):  # it has shown one step and then only thinks
+            p.steps = False
+            out = real(p)
+            if any(o["name"] == "停止回答" for o in out):
+                at = next(n for n, o in enumerate(out) if "model-response-label" in o.get("cls", ""))
+                out[at:at] = [{"i": 900, "type": "group", "cls": "thinking-collapsible"}, {"i": 901, "type": "text", "name": "查看文件"}]
+            return out
+        with mock.patch.object(FakeGemini, "items", items), mock.patch.object(engine, "STALL", 0.05), \
+                mock.patch.object(gemini.Driver, "renew", side_effect=AssertionError("it was working")):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], len(page.sent), page.stopped), ("done", 1, 0))
+        self.assertGreater(self.store.get(out["task_id"])["deadline"], time.time() + 86400)
+
+    def test_one_look_without_the_stop_button_ends_nothing(self):
+        """Seen on 31 December 2026: past its time limit, a task was stopped at the first such look."""
+        task = {"phase": "wait", "round": 2, "counters": {"idle": 1, "seen": [2, "x"], "seen_at": 0, "overtime": 1}, "deadline": 1}
+        self.assertTrue(engine.Worker._overtime(None, task))
+
+    def test_an_outage_is_waited_out(self):
+        answers = ["Gemini can't respond right now. Try again later."] * 3
+        page = FakeGemini(lambda m, c: answers.pop() if answers else f"{REPORT}\n{done(m)}")
+        with mock.patch.object(engine, "OUTAGE_WAITS", (0.001,) * 4):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], out["round"]), ("done", 4))
+        page = FakeGemini(lambda m, c: "Gemini can't respond right now. Try again later.")
+        with mock.patch.object(engine, "OUTAGE_WAITS", (0.001,) * 2):
+            _, out = self.run_task(page, root=self.project("y = 1\n"))
+        self.assertEqual((out["state"], out["error"], len(page.sent)), ("failed", "no_answer", 3))
+
+    def test_nothing_is_sent_while_the_network_is_down(self):
+        answers, looks = ["做到一半"], []
+        page = FakeGemini(lambda m, c: answers.pop() if answers else f"{REPORT}\n{done(m)}")
+
+        def online():
+            looks.append(len(page.sent))
+            return len(looks) > 3
+        with mock.patch.object(engine, "online", online):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], looks[:4], len(page.sent)), ("done", [1, 1, 1, 1], 2))
+        self.assertIn("网络断了", self.events(out))
+
+    def test_a_break_reminder_is_closed(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        page.dialog, page.dialog_buttons = "Time for a break?", ["Keep chatting"]
+        with mock.patch.object(gemini.Ui, "ready", REAL_READY):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], page.answer_given, page.flashed), ("done", "Keep chatting", 0))
+        for buttons, pressed in ((["Reminder settings", "Dismiss"], 2), (["Whatever"], 1), (["Settings", "Whatever"], None)):
+            items = [{"type": "group", "cls": "mat-mdc-dialog-container"}, *({"type": "button", "name": b} for b in buttons)]
+            items.insert(1, {"type": "text", "name": "Time for a break?"})
+            got = read_page([{"i": n - 1, "name": "", "cls": "", **o} for n, o in enumerate(items)]).decline
+            self.assertEqual(got, pressed, buttons)
+
+    def test_another_page_of_the_desktop_app_is_left(self):
+        """Seen on 1 January 2027: a search box on such a page was taken for the new layout, and the app was not used any more."""
+        page, real, away = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}"), FakeGemini.items, [True]
+
+        def items(p):
+            out = real(p)
+            if not away[0]:
+                return out
+            new = next(o["i"] for o in out if o["name"] == "发起新对话")
+            p.map = {new: p.map[new]}
+            return [{"i": 90, "type": "group", "name": "", "cls": "route-island-host"}, {"i": 91, "type": "edit", "name": "Search"}, out[new]]
+        call = FakeBridge.call
+
+        def press(b, cmd, timeout=30, **a):
+            if cmd == "invoke" and page.map.get(a.get("i")) == "new":
+                away[0] = False
+            return call(b, cmd, timeout, **a)
+        with mock.patch.object(FakeGemini, "items", items), mock.patch.object(FakeBridge, "call", press), mock.patch.object(gemini.Ui, "ready", REAL_READY):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], away, accounts.view(self.store).rows.get("app", {}).get("ready", True)), ("done", [False], True))
+        mixed = read_page([{"i": 0, "type": "group", "name": "", "cls": "route-island-host"}, {"i": 1, "type": "edit", "name": "Ask", "cls": "ql-editor ql-blank"}])
+        self.assertEqual((mixed.unsupported, mixed.editor), (False, 1))
+
+    def test_a_window_that_cannot_be_read_does_not_end_the_task(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}", busy_polls=3)
+        real, broken = FakeBridge.call, [12]
+
+        def call(b, cmd, timeout=30, **a):
+            if cmd == "snapshot" and broken[0] and any(t["phase"] == "wait" for t in self.store.recent(5)):
+                broken[0] -= 1
+                raise gemini.WindowUnavailable("看不到")
+            return real(b, cmd, timeout, **a)
+        with mock.patch.object(FakeBridge, "call", call):
+            root = self.project()
+            out = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=self.start(page), surface="app", files=["a.py"])
+            end = time.time() + 30
+            while self.store.get(out["task_id"])["state"] in ACTIVE and time.time() < end:
+                time.sleep(0.05)
+        self.assertEqual((self.store.get(out["task_id"])["state"], len(page.sent), broken), ("done", 1, [0]))
+
+
+FAKE_MCP = """
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    p = m.get("params") or {}
+    if m["method"] == "initialize": r = {"protocolVersion": "2025-06-18", "capabilities": {}}
+    elif m["method"] == "tools/list": r = {"tools": [{"name": "look", "description": "Looks\\nit up", "inputSchema": {"type": "object"}}, {"name": "wipe", "description": "no"}]}
+    else: r = {"content": [{"type": "text", "text": "found " + p["arguments"]["q"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "method": "notifications/message"})); print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"""
+
+
+class ToolTests(FolderTests):
+    """Skills, commands and MCP servers of the person's, for a Gemini whose own commands run in a sandbox."""
+
+    def setUp(self):
+        super().setUp()
+        self.skills = Path(tempfile.mkdtemp(prefix="gdock-skills-"))
+        skill = self.skills / "helper"
+        for name, text in (("SKILL.md", "# 怎么用\nsk-" + "a" * 24), ("references/more.md", "更多"), ("scripts/run.py", "print(1)"), ("runtime/log.json", "{}"), (".env", "K=1"), ("credentials.json", "{}")):
+            (skill / name).parent.mkdir(parents=True, exist_ok=True)
+            (skill / name).write_text(text, "utf-8")
+        (self.skills / "echo.py").write_text("import sys, os\nprint('中文', sys.argv[1:], os.getcwd())\nsys.stderr.write('warn')\nsys.exit(int(sys.argv[1] == 'bad') * 3)\n", "utf-8")
+        (self.skills / "mcp.py").write_text(FAKE_MCP, "utf-8")
+        (self.skills / "mcp.json").write_text(json.dumps({"mcpServers": {"lookup": {"command": sys.executable, "args": [str(self.skills / "mcp.py")]}, "geminidock": {"command": "x"}}}))
+        p = mock.patch.dict(os.environ, {"GEMINIDOCK_SKILLS": str(self.skills), "GEMINIDOCK_MCP_CONFIG": str(self.skills / "mcp.json")})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def call(self, box, *args):
+        out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(box / "tool.ps1"), *args], capture_output=True, timeout=60)
+        return out.returncode, out.stdout.decode("utf-8", "replace")
+
+    def test_a_task_uses_a_skill_a_command_and_an_mcp_server(self):
+        tools.allow(self.store, "helper", run=[sys.executable, str(self.skills / "echo.py")])
+        tools.allow(self.store, "lookup", mcp="lookup", only=["look"])
+        seen = {}
+
+        def work(folder, n):
+            box = folder / "tools"
+            seen["files"] = sorted(p.relative_to(box).as_posix() for p in box.rglob("*") if p.is_file())
+            seen["skill"] = (box / "skills/helper/SKILL.md").read_text("utf-8")
+            seen["guide"] = (box / "README.md").read_text("utf-8")
+
+            def later():  # the worker answers only after the message was sent
+                seen["run"] = self.call(box, "helper", "status", "--all")
+                ask = box / "ask.json"
+                ask.write_text(json.dumps({"tool": "helper", "args": ["bad", 'a "b" | c', "换行\n"]}), "utf-8")
+                seen["file"] = self.call(box, "run", str(ask))
+                seen["outside"] = self.call(box, "helper", "put", str(self.skills / "echo.py"))
+                seen["unknown"] = self.call(box, "cmd", "/c", "dir")
+                seen["list"] = self.call(box, "lookup", "list")
+                ask.write_text(json.dumps({"tool": "lookup", "args": ["call", "look", {"q": "它"}]}), "utf-8")
+                seen["mcp"] = self.call(box, "run", str(ask))
+                seen["wipe"] = self.call(box, "lookup", "call", "wipe")
+                self.edit(2)(folder, n)
+                page.conversations[page.current][-1][2] = 0
+            threading.Thread(target=later, daemon=True).start()
+        page = self.gemini(work)
+        page.busy_polls = 10**6
+        _, out = self.run_task(page, root=self.root, tools=["helper", "lookup"], skills=["helper"])
+        self.assertEqual(out["state"], "done", {k: v for k, v in seen.items() if k not in ("guide", "files", "skill")})
+        self.assertEqual(seen["files"], ["README.md", "skills/helper/SKILL.md", "skills/helper/references/more.md", "tool.ps1"])
+        self.assertIn("<secret>", seen["skill"])
+        self.assertIn("### helper", seen["guide"])
+        guide = tools.guide(Path("box"), {"far": {"run": [sys.executable, str(self.skills / "echo.py"), "--slot", "w2"], "only": []}}, [])
+        self.assertIn("凡是运行 `echo.py` 的地方", guide)
+        self.assertEqual(seen["run"][0], 0, seen["run"])
+        self.assertIn(f"中文 ['status', '--all'] {self.root}", seen["run"][1])
+        self.assertEqual(seen["file"][0], 3)
+        self.assertIn("""['bad', 'a "b" | c', '换行\\n']""", seen["file"][1])
+        self.assertIn("warn", seen["file"][1])
+        for name, text in (("outside", "只能用这个项目文件夹里的本机文件"), ("unknown", "不能用 cmd"), ("wipe", "只放行了：look")):
+            self.assertEqual(seen[name][0], 1, name)
+            self.assertIn(text, seen[name][1])
+        self.assertEqual(seen["list"][1].strip(), "- look：Looks it up")
+        self.assertEqual((seen["mcp"][0], seen["mcp"][1].strip()), (0, "found 它"))
+        folder = Path(self.store.get(out["task_id"])["task_dir"])
+        self.assertIn("技能 helper、工具 helper、工具 lookup", (folder / "brief.md").read_text("utf-8"))
+        self.assertFalse((folder / "tools").exists())
+        self.assertEqual(len((folder / "tool-calls.jsonl").read_text("utf-8").splitlines()), 7)
+
+    def test_only_what_the_person_allowed(self):
+        for kw in ({"tools": ["helper"]}, {"skills": ["nothing"]}, {"skills": ["helper"], "mode": "chat"}, {"skills": ["helper"], "surface": "web"}):
+            with self.assertRaises(BadRequest, msg=kw):
+                api.dispatch(self.store, dir=str(self.root), brief=BRIEF, worker=lambda t: self.fail("started"), **{"surface": "app", **kw})
+        for bad in (dict(name="x y", run=["python"]), dict(name="x", run=["no-such-program"]), dict(name="x", run=[]), dict(name="geminidock", mcp="geminidock"), dict(name="x", mcp="nope")):
+            with self.assertRaises(BadRequest, msg=bad):
+                tools.allow(self.store, **bad)
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            a = mock.Mock(how="allow", only="status, list", run=["--", sys.executable, "x.py"])
+            a.name = "helper"
+            self.assertEqual(cli.tool(self.store, a), 0)
+        self.assertIn("只放行：status、list", shown.getvalue())
+        self.assertEqual(api.settings(self.store)["tools"], ["helper"])
+        self.assertTrue(tools.remove(self.store, "helper"))
+        self.assertEqual(tools.grants(self.store), {})
+
+    def test_local_files_stay_out_of_reach(self):
+        work = self.root / "copy"
+        work.mkdir()
+        fine = ["/home/me/x", "/tmp/x", "https://x.com/a", "a.py", "echo a:b", str(work / "new.txt"), str(self.root / "a.py"), "--path=" + str(work / "x")]
+        for arg in fine:
+            tools.guard(arg, work, self.root)
+        for arg in (str(self.root / "new.txt"), "..\\..\\x", "--path=C:/Windows/win.ini", "/Windows/win.ini", "\\\\server\\share\\x", str(work) + "2"):
+            with self.assertRaises(BadRequest, msg=arg):
+                tools.guard(arg, work, self.root)
+
+    def test_scripts_and_programs_that_stay_running(self):
+        """A tool may leave a program running that holds on to its output, as a browser does."""
+        (self.skills / "cat.py").write_text("import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n"
+                                            "print(sys.stdin.buffer.read().decode('utf-8'))\n", "utf-8")
+        (self.root / "job.mjs").write_text("做事", "utf-8")
+        tools.allow(self.store, "web", run=[sys.executable, str(self.skills / "cat.py")])
+        box = self.root / "box"
+        tools.prepare(self.store, box, ["web"], [])
+        relay, began = tools.Relay(self.store, box, self.root, self.root, ["web"], self.root / "log"), time.time()
+        try:
+            self.assertEqual(relay._run("web", [], "job.mjs"), (0, "做事\n", ""))
+            self.assertLess(time.time() - began, 6)
+            with self.assertRaises(BadRequest):
+                relay._run("web", [], str(self.skills / "cat.py"))
+        finally:
+            relay.close()
+
+    def test_a_call_that_was_cut_off_is_not_repeated(self):
+        box = self.root / "box"
+        tools.prepare(self.store, box, [], [])
+        (box / "busy" / "abc.json").write_text("{}")
+        tools.Relay(self.store, box, self.root, self.root, [], self.root / "log").close()
+        self.assertIn("不要直接重跑", json.loads((box / "out" / "abc.json").read_text("utf-8"))["stderr"])
+
+
+for _name in [n for n in dir(FolderTests) if n.startswith("test_")]:
+    if _name not in vars(ToolTests):
+        setattr(ToolTests, _name, None)  # they say nothing about tools
 
 
 class RemoteTests(TaskCase):

@@ -15,7 +15,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 
-from . import accounts, api, gemini
+from . import accounts, api, gemini, tools
 from .errors import GdockError
 from .store import Store
 
@@ -323,4 +323,5 @@ def print_overview(store: Store) -> None:
     for f in fields(store):
         others = "、".join(text for n, (_, text, _) in enumerate(f.choices) if n != f.now)
         print(f"{pad(f.label, LABEL)}{pad(f.choices[f.now][1], 18)}" + (f"可选：{others}" if others else ""))
+    print(f"{pad('本机工具', LABEL)}{'、'.join(tools.grants(store)) or '未放行'}")
     print("\n运行 geminidock 打开交互配置。")

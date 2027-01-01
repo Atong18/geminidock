@@ -16,6 +16,7 @@ from .bridge import BRIDGE_EXE
 from .errors import BadRequest, GdockError
 from .protocol import check_brief, digest, first_message, folder_file, folder_message, next_message, render_brief, task_title
 from .store import ACTIVE, AUTO, LEASE_SECONDS, NEEDS_HUMAN, STATE_DIR, Store
+from . import tools as local_tools
 from .workspace import TASK_ROOT, Workspace
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "geminidock.py"
@@ -52,7 +53,7 @@ def _parse_models(model: str | None) -> list[str] | None:
 
 
 def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow=None, checks=None, surface: str = "auto", mode: str = "task",
-             model: str | None = None, timeout_min: float = 40, apply: bool = True, title: str = "", worker=start_worker) -> dict:
+             model: str | None = None, timeout_min: float | None = None, apply: bool = True, title: str = "", tools=None, skills=None, worker=start_worker) -> dict:
     root = Path(dir.strip()).expanduser()
     if not root.is_absolute():  # a missing folder would otherwise mean wherever this server was started
         raise BadRequest(f"dir 要写项目目录的绝对路径，收到 {dir!r}")
@@ -63,12 +64,18 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         raise BadRequest("不能把整个磁盘当作项目目录")
     if mode not in ("task", "chat"):
         raise BadRequest("mode 只能是 task 或 chat")
-    if not timeout_min > 0:
+    if timeout_min is not None and not timeout_min > 0:
         raise BadRequest("timeout_min 要大于 0")
     warnings = check_brief(brief)
     asked = surface
     gemini.check_surface(surface)
     files, allow, checks = _clean(files), _clean(allow), _clean(checks)
+    tools, skills = _clean(tools), _clean(skills)
+    if tools or skills:
+        local_tools.check(store, tools, skills)
+        if mode != "task" or not (surface == "app" or surface == AUTO and accounts.view(store).prefs["where"] != "web"):
+            raise BadRequest("技能和工具只能在 Gemini 桌面端的任务模式里用：surface=app，mode=task")
+        surface = "app"
     models = _parse_models(model)
     wanted = models or accounts.view(store).prefs["models"] or None  # what the person set counts unless the task says otherwise
     text = render_brief(brief)
@@ -80,6 +87,8 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         text += "\n\n（本次改动只作为提案保存，不会写入项目。）"
 
     same = [os.path.normcase(str(root)), render_brief(brief), mode, apply, _same(root, files), _same(root, allow), checks]
+    if tools or skills:
+        same.append([tools, skills])
     if models is not None:
         same.append([gemini.model_key(m) for m in models])
     key = hashlib.sha256(repr(same).encode()).hexdigest()
@@ -101,7 +110,7 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         (task_dir / "brief.md").write_text(text + "\n", "utf-8")
         (task_dir / "round-1.prompt.md").write_text(message, "utf-8")
         now = time.time()
-        options = {"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min, "auto": asked == AUTO, "files": files, "title": title}
+        options = {"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min or 0, "auto": asked == AUTO, "files": files, "title": title, **({"tools": tools} if tools else {}), **({"skills": skills} if skills else {})}
         if wanted:
             options["models"] = wanted
         task, created = store.add(dict(task_id=task_id, key=key, dir=str(root), task_dir=str(task_dir), surface=surface, mode=mode, state="queued",
@@ -158,8 +167,7 @@ def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, 
     opts = {**task["options"], "followup": fingerprint}
     if checks is not None:
         opts["checks"] = _clean(checks)
-    if timeout_min:
-        opts["timeout_min"] = timeout_min
+    opts["timeout_min"] = timeout_min or 0
     ws = Workspace(Path(task["dir"]), Path(task["task_dir"]), opts.get("allow"))
     if engine.in_folder(task):
         return _reopen(store, task, opts, ws, text, _clean(files), worker)
@@ -323,7 +331,7 @@ def settings(store: Store, *, default: str | None = None, where: str | None = No
         accounts.set_prefs(store, **changes)
     v = accounts.view(store)
     out = {"default": v.prefs["default"] or "auto", "default_account": v.rows.get(v.prefs["default"], {}).get("label", ""), "where": v.prefs["where"], "rotate": v.prefs["rotate"], "together": v.prefs["together"], "parallel": v.prefs["parallel"],
-           "model": ",".join(v.prefs["models"] or gemini.MODELS), "free": v.free(), "remote": v.prefs["remote"], "next": accounts.next_up(store)}
+           "model": ",".join(v.prefs["models"] or gemini.MODELS), "free": v.free(), "remote": v.prefs["remote"], "tools": list(local_tools.grants(store)), "next": accounts.next_up(store)}
     note = accounts.default_trouble(store)
     return {**out, "note": note} if note else out
 

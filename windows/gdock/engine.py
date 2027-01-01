@@ -14,10 +14,12 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
-from . import accounts, folders
+from . import accounts, folders, tools
 from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer, NoModel, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
 from . import gemini
 from .gemini import Driver
@@ -32,14 +34,19 @@ PROMPT_BUDGET = int(os.environ.get("GEMINIDOCK_PROMPT_CHARS", "100000"))
 CHECK_TIMEOUT = 900.0
 MAX_REVISIONS = 3  # answers sent back because a change did not apply or a check failed
 MAX_NEEDS = 5  # rounds of "please send me these files"
-MAX_NUDGES = 2  # answers that stopped without the DONE line
+MAX_NUDGES = 5  # answers that stopped without the DONE line
 IDLE_POLLS = 5  # quiet polls before an answer counts as stopped
 MAX_WINDOW_FAILURES = 6
 MAX_WINDOW_FAILURES_AUTO = 3  # before a task that may go to any account tries the next one
 MAX_RESPAWNS = 5
 HUMAN_WAIT = 2 * 3600.0
 LOOK_AGAIN = 30.0  # seconds between looks at who is signed in to the desktop app, while no account may take the task
-STALL = 180.0  # seconds without any visible change before the page is loaded anew; doubles every time
+STALL = 180.0  # seconds without any sign of Gemini after a message before the page is loaded anew; doubles every time
+QUIET = 1800.0  # the same once Gemini has begun: it may think for long without showing anything
+FOREVER = 10 * 365 * 86400.0  # the time limit of a task without one
+OUTAGE_WAITS = (1, 2, 5, 10, 20, 30)  # minutes before Gemini is asked again after it said that it cannot answer right now
+# As seen on 31 December 2026: "Gemini can't respond right now. Try again later."
+_OUTAGE = re.compile(r"(?:can.t|cannot|unable to) respond right now|\btry again later\W*$|(?:暂时|现在|目前)(?:无法|不能)(?:回答|回复|响应)|(?:請|请)?稍[后後](?:再试|重试|再試|重試)\W*$", re.I)
 # All that Gemini says when its own side fails, as seen on 28 December 2026.
 _ERROR_ANSWER = re.compile(r"\b(?:encounter(?:ed|ing) an error|something went wrong)\b|(?:遇到|出现|发生|遇到了|出现了|发生了)(?:一个|一些|点)?(?:错误|问题)|出了(?:点|些)?(?:错|问题)|出错了|發生錯誤|出了點問題", re.I)
 # Its stock phrases for "not me", which on 28 December 2026 it now and then gave to a harmless task and did it when asked again.
@@ -60,6 +67,17 @@ def failing_tests(output: str) -> set[str]:
 def test_name(test_id: str) -> str:
     """`tests/x.py::Cls::test_a` and `test_a (x.Cls.test_a)` both give `test_a`."""
     return test_id.split("::")[-1].split(" ")[0]
+
+
+def online() -> bool:
+    """Is there a way to Google at all? Goes through the proxy of Windows, as Gemini does."""
+    try:
+        urllib.request.urlopen("https://www.gstatic.com/generate_204", timeout=5).close()
+    except urllib.error.HTTPError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def in_folder(task: dict) -> bool:
@@ -112,6 +130,8 @@ def clear(task: dict) -> None:
     """Forget the state of the project before the last round, and the working copy."""
     shutil.rmtree(before(task["task_id"]), ignore_errors=True)
     copy = desk(task)
+    if copy is None:
+        shutil.rmtree(Path(task["task_dir"]) / tools.BOX, ignore_errors=True)
     if copy is not None and copy.parent.name == DESK_ROOT:
         shutil.rmtree(copy / TASK_ROOT, ignore_errors=True)  # first: without it `settle` knows that the rest is no longer complete
         shutil.rmtree(copy, ignore_errors=True)
@@ -131,6 +151,7 @@ class Worker:
         self.store = store
         self.id = task_id
         self.owner = uuid.uuid4().hex
+        self._relay: tools.Relay | None = None
         self.pace = pace  # tests run faster
         self.look_after = look_after or (lambda: None)  # called now and then so workers revive each other's tasks
         task = store.get(task_id)
@@ -204,6 +225,7 @@ class Worker:
                 self.store.log(self.id, "监督进程曾经停顿，重新排队接续")
             finally:
                 self._stop.set()
+                self._close_relay()
                 self.driver.close()
             self.owner, self._stop, self._lost = uuid.uuid4().hex, threading.Event(), threading.Event()
 
@@ -222,6 +244,7 @@ class Worker:
                         self.set(phase="process")
                         continue
                     raise Finished("timeout", "超过时限仍未完成。", "timeout")
+                self._serve(task)
                 began = time.time()
                 try:
                     try:
@@ -251,6 +274,9 @@ class Worker:
                     self.sleep(5)
                     self._extend(began)
                 except NoAnswer as exc:
+                    if self._offline():
+                        self._extend(began)
+                        continue
                     self._no_answer(exc)
                 except AccountChanged as exc:
                     self.say(str(exc))
@@ -284,6 +310,14 @@ class Worker:
                         failures, human_since = 0, 0.0
                         continue
                     self.say(f"{exc}（第 {failures} 次，自动重试）")
+                    if failures >= MAX_WINDOW_FAILURES and task["phase"] == "wait":  # Gemini has its message and goes on without the window
+                        human_since = human_since or began
+                        if time.time() - human_since > HUMAN_WAIT:
+                            raise Finished("failed", str(exc), exc.code) from exc
+                        self.set(state=NEEDS_HUMAN, message=f"看不到 Gemini 里的这段对话，Gemini 可能还在做，没有停它：{exc}")
+                        self.sleep(30)
+                        self._extend(began)
+                        continue
                     if failures >= MAX_WINDOW_FAILURES:
                         raise Finished("failed", str(exc), exc.code) from exc
                     if failures == 3 and self.driver.surface != "app":
@@ -321,20 +355,21 @@ class Worker:
                 and (t["phase"] == "wait" or t["phase"] == "send" and t["round"] > 1) and overlap(t["dir"], task["dir"])]
 
     def _overtime(self, task: dict) -> bool:
-        """The time is up: go on all the same? What has been delivered is still looked at, and while Gemini is visibly at
-        work it gets as much time again. On 29 December 2026 a task was cut off 27 seconds before it was done."""
+        """The time is up: go on all the same? What has been delivered is still looked at, and Gemini is never cut off while it
+        works: on 31 December 2026 one look at which it seemed to pause was enough to stop a task that was nearly done.
+        Whether it really stopped is found out in `_wait`."""
         if task["phase"] == "process":
             return True
-        c, now, extra = task["counters"], time.time(), task["options"]["timeout_min"] * 60
-        if task["phase"] != "wait" or c.get("idle") or now > task["deadline"] + extra:
+        c, now = task["counters"], time.time()
+        if task["phase"] != "wait":
             return False
-        if (c.get("seen") or [0])[0] != task["round"]:
-            return True  # nobody has looked yet
-        if now - c["seen_at"] > STALL:
+        if c.get("idle") or (c.get("seen") or [0])[0] != task["round"]:
+            return True  # not sure yet, or nobody has looked
+        if now - c["seen_at"] > QUIET:
             return False
         if not c.get("overtime"):
             self.count("overtime")
-            self.say(f"到时限了，但 Gemini 还在做，最多再等 {extra / 60:g} 分钟")
+            self.say("到时限了，但 Gemini 还在做，等它做完")
         return True
 
     def _wait_turn(self) -> None:
@@ -358,7 +393,7 @@ class Worker:
                     plan = known.rows.get(surface, {}).get("plan")
                     self.say(f"分配给 {surface}" + (f"（{plan}）" if plan else ""))
                 if not task["deadline"]:
-                    self.set(deadline=time.time() + task["options"]["timeout_min"] * 60)
+                    self.set(deadline=time.time() + (task["options"]["timeout_min"] * 60 or FOREVER))
                 return
             stuck = (stuck or time.time()) if why == NO_ACCOUNT else 0.0
             if stuck and time.time() - stuck > HUMAN_WAIT:
@@ -406,9 +441,9 @@ class Worker:
             return
         self._give_up(task, exc)
 
-    def _give_up(self, task: dict, exc: NoAnswer) -> None:
+    def _give_up(self, task: dict, exc: NoAnswer, tries: int = 2) -> None:
         accounts.trouble(self.store, task["surface"], exc)
-        raise Finished("failed", f"{exc}。试了两次都这样，可能是网络或代理中断、Gemini 服务出错，也可能是 Google 限制了这个账号。它先休息一小时，不要马上重派；"
+        raise Finished("failed", f"{exc}。试了 {tries} 次都这样，可能是网络或代理中断、Gemini 服务出错，也可能是 Google 限制了这个账号。它先休息一小时，不要马上重派；"
                        "可以自己在 Gemini 里发一句话，看能不能正常回答，恢复后在设置菜单里选它并重新检查。", exc.code)
 
     def _line_up(self, options: dict) -> None:
@@ -472,6 +507,8 @@ class Worker:
                 write_file(place.parent / ".gitignore", b"*\n")
             extra = {"desk": str(place)}
             note = copy_note(str(root), self.ws.lend(place, before(self.id), opts.get("files") or []))
+        if opts.get("tools") or opts.get("skills"):
+            note = (note + "\n\n" if note else "") + tools.note(opts.get("tools") or [], opts.get("skills") or [])
         inside = folders.inside(Path(extra["desk"]) if extra else root, mount)
         text = brief.read_text("utf-8")
         if "## 怎么交付" not in text:
@@ -486,9 +523,24 @@ class Worker:
             if task and task["state"] not in ACTIVE and desk(task) == box.parent.parent:
                 clear(task)
 
+    def _tool_box(self, task: dict) -> Path:
+        return (desk(task) or self.ws.root) / TASK_ROOT / self.id / tools.BOX
+
+    def _serve(self, task: dict) -> None:
+        """Answer what Gemini asks of the tools this task may use, from its first message to the end of the task."""
+        if self._relay is None and task["options"].get("tools") and in_folder(task) and task["phase"] == "wait" and self._tool_box(task).is_dir():
+            self._relay = tools.Relay(self.store, self._tool_box(task), desk(task) or self.ws.root, self.ws.root, task["options"]["tools"], self.dir / "tool-calls.jsonl")
+
+    def _close_relay(self) -> None:
+        relay, self._relay = self._relay, None
+        if relay is not None:
+            relay.close()
+
     def _lay_out(self, task: dict) -> None:
         """Right before a message: put everything where Gemini works, and remember how it was."""
-        copy = desk(task)
+        copy, opts = desk(task), task["options"]
+        if opts.get("tools") or opts.get("skills"):
+            tools.prepare(self.store, self._tool_box(task), opts.get("tools") or [], opts.get("skills") or [])
         if copy is None:
             self.ws.snapshot(before(self.id))
             return
@@ -503,6 +555,8 @@ class Worker:
         if task["surface"] == "app" and folders.available() and nothing_sent(task) and not in_folder(task):
             self._use_folder(task)
             task = self.task()
+        if (task["options"].get("tools") or task["options"].get("skills")) and not in_folder(task):
+            raise Finished("failed", "技能和工具只能在 Gemini 桌面端的任务模式里用，这个任务被分到了别处。请用 surface=app、mode=task 重派。", "no_tools")
         self._baseline(task)
         task = self.task()
         text = self.prompt(task).read_text("utf-8")
@@ -681,12 +735,20 @@ class Worker:
         if page.limit and not page.generating:
             raise Finished("failed", f"Gemini 提示额度或频率受限：{page.limit}", "rate_limited")
         if page.generating:
-            self.count("idle", reset=True)
-            if self._stalled(page, n):
-                self._refresh(self.task())
+            c = self.task()["counters"]
+            self.set(counters={**c, "idle": 0, "retry_at": 0})
+            begun = page.begun or bool(page.turn(self.id, n).segments)
+            if begun and c.get("outages"):
+                self.count("outages", reset=True)
+            why = self._stalled(page, n, begun)
+            if why:
+                self._refresh(self.task(), why)
                 return
         else:
             idle, said = self.count("idle"), page.turn(self.id, n).text().strip()
+            if idle >= 2 and _OUTAGE.search(said[-200:]):
+                self._outage(said[-80:])
+                return
             if idle >= 2 and len(said) < 300 and _ERROR_ANSWER.search(said):
                 raise NoAnswer(f"Gemini 只回了一句出错：{said[:80]}")
             if idle >= 2 and len(said) < 300 and _REFUSAL.search(said):
@@ -702,6 +764,10 @@ class Worker:
                 self._next_round(f"你停下来问：\n{said[-600:]}\n\n不用这个权限，也不用搜索电脑。项目就在 {where}，文件夹已经挂在这个对话上，直接打开里面的文件，把剩下的做完。", keep_span=True)
                 return
         if not page.generating and idle >= IDLE_POLLS:
+            if self._offline():
+                return
+            if time.time() > self.task()["deadline"]:
+                raise Finished("timeout", "超过时限，Gemini 已经停下，没有做完。", "timeout")
             if self.count("nudges") > MAX_NUDGES:
                 raise Finished("failed", "Gemini 多次中途停下，没有给出完整结果。", "stalled")
             self.say("Gemini 中途停下了，催它继续")
@@ -736,21 +802,60 @@ class Worker:
         raw = (copy and read_file(copy / TASK_ROOT / self.id / name)) or read_file(self.dir / name) or b""
         return raw[:200_000].decode("utf-8-sig", "replace").strip()
 
-    def _stalled(self, page, n: int) -> bool:
-        """Has nothing changed on the page for a while? The answer may be lost on its way, which the page never notices."""
+    def _offline(self) -> bool:
+        """Is the network down? Then nothing is sent and nothing pressed; the caller looks again later."""
+        if online():
+            return False
+        self.say("网络断了，等它恢复，先不动 Gemini")
+        self.sleep(15)
+        return True
+
+    def _outage(self, said: str) -> None:
+        """Gemini says that it cannot answer right now. Asked again after a while, each time a longer one."""
+        c = self.task()["counters"]
+        tries, due = c.get("outages", 0), c.get("retry_at", 0)
+        if not due:
+            if tries >= len(OUTAGE_WAITS):
+                self._give_up(self.task(), NoAnswer(f"Gemini 一直说现在回答不了：{said}"), tries)
+            self.set(counters={**c, "retry_at": time.time() + OUTAGE_WAITS[tries] * 60})
+            self.say(f"Gemini 说现在回答不了，{OUTAGE_WAITS[tries]} 分钟后再请它接着做")
+        if time.time() < due or not due:
+            self.sleep(30)
+            return
+        if self._offline():
+            return
+        self.set(counters={**c, "retry_at": 0, "outages": tries + 1})
+        self._next_round("刚才 Gemini 的服务中断了。从停下的地方接着做，把剩下的做完。" if in_folder(self.task()) else
+                         "The service was interrupted. Continue from where you stopped and complete the task. Do not repeat blocks that were already complete; send again in full any block that was cut off.", keep_span=True)
+
+    def _stalled(self, page, n: int, begun: bool) -> str:
+        """Why the page should be loaded anew, '' to leave Gemini alone. While it works it is left alone however long it takes. A message
+        it never reacted to may be lost on its way, and a page whose connection broke does not notice by itself."""
         c, now = self.task()["counters"], time.time()
         seen = hashlib.sha256(repr(page.progress).encode()).hexdigest()[:12]  # a task may work for long and only show its steps
         if c.get("seen") != [n, seen]:
-            self.set(counters={**c, "seen": [n, seen], "seen_at": now})
-            return False
-        return now - c["seen_at"] > STALL * 2 ** c.get("refreshed", 0)
+            self.set(counters={**c, "seen": [n, seen], "seen_at": now, "offline": 0})
+            return ""
+        quiet = now - c["seen_at"]
+        if quiet <= STALL or now - c.get("probed", 0) < min(STALL, 60):
+            return ""
+        up = online()
+        self.set(counters={**c, "probed": now, "offline": int(not up)})
+        if not up and quiet < QUIET:
+            self.say("网络断了，等它恢复，先不动 Gemini")
+            return ""
+        if up and c.get("offline"):
+            return "网络恢复了，重新打开对话看看"
+        if quiet > (QUIET if begun else STALL) * 2 ** c.get("refreshed", 0):
+            return f"Gemini 已经 {quiet / 60:.0f} 分钟没有任何变化，重新打开对话看看" if begun else "消息发出后 Gemini 一直没有反应，重新打开对话看看"
+        return ""
 
-    def _refresh(self, task: dict) -> None:
+    def _refresh(self, task: dict, why: str) -> None:
         """Load the conversation anew, as a person would. An answer that is still being written goes on there. If Gemini
         opens another page instead, or the conversation without our last message, that message never got through and is
         sent once more. A page that merely stays empty says nothing: sending again could have the work done twice."""
         n, conv_id = task["round"], task["conv_id"]
-        self.say("Gemini 几分钟没有动静，刷新页面看看")
+        self.say(why)
         self.count("refreshed")
         self.driver.renew(stop=False)
         with self.driver.session(lock_timeout=30.0, conv_id=conv_id) as ui:
@@ -962,6 +1067,7 @@ class Worker:
             pass
 
     def _finish(self, end: Finished) -> str:
+        self._close_relay()
         task = self.task()
         if end.state != "done" and not task["conv_id"]:
             self.driver.dismiss()  # nothing was sent there, so nobody needs that window

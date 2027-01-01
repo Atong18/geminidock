@@ -593,6 +593,16 @@ class Ui:
             if page.editor is None and not (page.generating and page.conv_id):
                 detail = f"url={page.url or '无'} editor={page.editor is not None} account={bool(page.account)} turns={len(page.turns)} gen={page.generating} covered={page.covered_by is not None}"
                 raise WindowUnavailable(f"{self.surface} 的 Gemini 页面没有加载出来（{detail}）")
+        if page.unsupported and self.surface == "app":
+            # Seen on 1 January 2027: another page of the app, with a search box. The app has no extensions, so this is never about one.
+            if self.in_use():
+                raise UserBusy("你正在使用 Gemini 窗口，等你切走后继续")
+            if page.new_chat is not None:
+                self.bridge.call("invoke", i=page.new_chat)
+            page = self.until(lambda p: loaded(p) and not p.unsupported, 15)
+            if page is None:
+                raise WindowUnavailable("Gemini 桌面端停在认不出的页面上，稍后再试")
+            return self.ready()
         if page.unsupported:
             raise UnsupportedLayout(f"{self.surface} 的账号（{page.account_label or '未知'}）用的是 Gemini 新界面，要先在这个浏览器用户里装一次 GeminiDock Helper 扩展（chrome://extensions 打开开发者模式，加载 {EXTENSION}）。没装之前请用别的账号")
         if page.signed_out:

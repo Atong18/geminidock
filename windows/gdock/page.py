@@ -47,6 +47,10 @@ ALLOW_CHAT = _names("在此对话中允许", "Allow for this chat", "在此對�
 ALLOW_ONCE = _names("允许一次", "Allow once", "允許一次")
 # What the app then sends in the person's name. It belongs to the message that led to the card.
 _CARD_ANSWER = re.compile(r"^(?:You said|你说|您说|你說|您說)?\s*[:：]?\s*(?:Allow for this chat|Allow once|Don.t allow|在此对话中允许|允许一次|不允许|在此對話中允許|在這個對話中允許|允許一次|不允許)\s*$", re.I)
+# A reminder that only has to be closed, seen on 31 December 2026: "You've been chatting for a while now, so it might be time for a break."
+BREAK = re.compile(r"^(?:Time for|Take) a break|^(?:该|要不要|是时候)?休息(?:一下|片刻)|^該休息", re.I)
+BREAK_OK = _names("Close", "Dismiss", "Got it", "OK", "Okay", "Continue", "Continue chatting", "Keep chatting", "关闭", "忽略", "知道了", "好", "好的", "确定", "继续", "继续聊天", "继续对话",
+                  "關閉", "知道了", "好的", "確定", "繼續", "繼續對話")
 SIGN_IN = _names("登录", "Sign in", "登入")
 
 # The new layout names the group around every message: "You", "Gemini", "You (turn 2)".
@@ -105,6 +109,7 @@ class Page:
     rename_cancel: int | None = None  # the "Cancel" button of the dialog that renames a conversation
     stop_yes: int | None = None  # the buttons of the question whether to really stop Gemini
     stop_no: int | None = None
+    begun: bool = False  # has Gemini shown any step of its work on the last message
     remote: tuple[str, int] | None = None  # the message of ours for which Gemini asks to use the remote computer, unanswered
     remote_allow: int | None = None  # the button that agrees to it, for this conversation if there is a choice
     takes_files: bool = False  # the extension is new enough to attach a file
@@ -248,9 +253,11 @@ def read_page(items: list[dict]) -> Page:
     dialog_head = ""
     # New layout: inside a message of ours, code block expected, its top and bottom, answer complete, item before was its label
     asking, code_next, code_box, answered, label_at = False, False, None, True, -1
-    island = any("route-island-host" in o.get("cls", "") or o.get("aid", "").startswith("base-ui-") for o in items)
+    island = any("route-island-host" in o.get("cls", "") or o.get("aid", "").startswith("base-ui-") for o in items) \
+        and not any(o["type"] == "edit" and "ql-editor" in o.get("cls", "") for o in items)  # parts of it also turn up around the old input box
     in_box = False  # new layout: among the files in the input box
     renaming, any_button = False, None
+    steps = False  # among the steps shown while Gemini thinks
     card = ""  # the card in an answer: "open", then "remote" if it is about the remote computer
     status_line, member, overlay, thinking, upsell_unbounded = "", False, False, False, False
     upsell_rects: list[tuple[int, int, int, int]] = []
@@ -273,6 +280,14 @@ def read_page(items: list[dict]) -> Page:
         elif kind in ("text", "button") and name.strip():
             page.progress.append(name.strip())
 
+        if "screen-reader-user-query-label" in cls:
+            page.begun = steps = False
+        elif "thinking-collapsible" in cls:
+            steps = True
+        elif "model-response-label" in cls:
+            steps = False
+        elif steps and kind == "text" and name.strip():
+            page.begun = True
         if "gem-banner-container" in cls or "screen-reader-user-query-label" in cls:  # a message after a card means it was answered
             card, page.remote, page.remote_allow = "open" if "gem-banner-container" in cls else "", None, None
         elif card == "open" and kind == "text" and "header-text" in cls:
@@ -356,7 +371,7 @@ def read_page(items: list[dict]) -> Page:
                         page.stop_yes = i
                     elif label in STOP_NO:
                         page.stop_no = i
-            if kind == "button" and (label in DECLINE or (label in _names("Close", "关闭", "關閉") and WELCOME.match(dialog_head))):
+            if kind == "button" and (label in DECLINE or BREAK.match(dialog_head) and label in BREAK_OK or (label in _names("Close", "关闭", "關閉") and WELCOME.match(dialog_head))):
                 if page.decline is None or decline_in_upsell or not in_upsell_here:
                     page.decline = i
                     decline_in_upsell = in_upsell_here
@@ -524,6 +539,8 @@ def read_page(items: list[dict]) -> Page:
             page.generating = True  # the buttons under an answer appear when it is complete
         for t in page.turns:
             t.segments = [(k, body.strip("\n") if k == "code" else body) for k, body in t.segments]
+    if page.decline is None and BREAK.match(dialog_head) and len(page.consent_buttons) == 1:
+        page.decline = page.consent_buttons[0][0]
     page.consent = bool(CONSENT.search(" ".join(dialog)))
     if page.consent:
         page.decline = None

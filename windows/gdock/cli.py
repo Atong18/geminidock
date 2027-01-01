@@ -9,7 +9,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import __version__, api
+from . import __version__, api, tools
 from .accounts import ROTATE, WHERE
 from .errors import GdockError
 from .protocol import TEMPLATE, parse_brief
@@ -54,6 +54,26 @@ def follow(store: Store, task_ids: list[str]) -> int:
             return next((code for code in (EXIT.get(o["state"], 1) for o in outs) if code), 0)
 
 
+def tool(store: Store, a) -> int:
+    """What the person lets Gemini use. Only here, not over MCP, so that no agent does it for them."""
+    only = [x.strip() for x in getattr(a, "only", "").split(",") if x.strip()]
+    if a.how == "allow":
+        tools.allow(store, a.name, run=a.run[1:] if a.run[:1] == ["--"] else a.run, only=only)
+    elif a.how == "mcp":
+        tools.allow(store, a.name, mcp=a.name, only=only)
+    elif a.how == "remove" and not tools.remove(store, a.name):
+        print(f"本来就没有放行 {a.name}", file=sys.stderr)
+    now = tools.grants(store)
+    for name, g in now.items():
+        print(f"{name}  {'MCP' if g.get('mcp') else subprocess.list2cmdline(g['run'])}  {'只放行：' + '、'.join(g['only']) if g['only'] else '全部放行'}")
+    if not now:
+        print("还没有放行任何工具")
+    left = [s for s in tools.servers() if s not in now]
+    if left and a.how in (None, "list"):
+        print(f"本机还有这些 MCP 没有放行：{'、'.join(left)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -72,7 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--title", default="", help="任务名，也是 Gemini 里那条对话的名字；不写就取目标的开头")
     d.add_argument("--mode", default="task", choices=["task", "chat"])
     d.add_argument("--model", default=None, help="指定模型或逗号分隔备选顺序，如 Carbon,Neon / Helium")
-    d.add_argument("--timeout", type=float, default=40, help="时限（分钟）")
+    d.add_argument("--timeout", type=float, help="时限（分钟），默认不限；到了时限也只在 Gemini 已经停下时才结束")
+    d.add_argument("--tool", action="append", default=[], help="Gemini 可以用的本机工具，要先放行，可重复")
+    d.add_argument("--skill", action="append", default=[], help="给 Gemini 用的技能，可重复")
     d.add_argument("--no-apply", action="store_true", help="只保存提案，不写入项目")
     d.add_argument("--no-wait", action="store_true", help="派发后立即返回")
 
@@ -103,6 +125,17 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--model", help="默认模型，可用逗号写备选顺序；auto 恢复原样")
     se.add_argument("--free", choices=["on", "off"], help="是否使用免费账号")
     se.add_argument("--remote", choices=["on", "off"], help="Gemini 要在联网的远程电脑上运行代码时，是否自动同意，默认每次等你点")
+    to = sub.add_parser("tool", help="放行给 Gemini 用的本机工具：不写就列出，allow <名字> -- <命令>，mcp <MCP 名>，remove <名字>")
+    how = to.add_subparsers(dest="how")
+    al = how.add_parser("allow", help="放行一个命令行工具，如 allow mytool -- python C:/tools/mytool.py")
+    al.add_argument("name")
+    al.add_argument("--only", default="", help="只放行这些子命令，逗号分开；不写就是全部")
+    al.add_argument("run", nargs=argparse.REMAINDER, help="-- 后面写命令")
+    mc = how.add_parser("mcp", help="放行一个已经在本机配置好的 MCP")
+    mc.add_argument("name")
+    mc.add_argument("--only", default="", help="只放行这些功能，逗号分开；不写就是全部")
+    how.add_parser("remove", help="收回").add_argument("name")
+    how.add_parser("list", help="列出已经放行的")
     th = sub.add_parser("thinking", help="桌面端任务模式的思考强度：on 解锁低中高三档并默认用高，off 还原")
     th.add_argument("action", choices=["status", "on", "off"])
     th.add_argument("--backup-dir", help="原始文件的备份不在默认位置时指明")
@@ -127,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "worker":
             return run_worker(a.task_id)
         store = Store()
+        if a.cmd == "tool":
+            return tool(store, a)
         if a.cmd == "thinking":
             return thinking(store, a.action, a.backup_dir)
         if a.cmd in (None, "menu", "use", "settings"):
@@ -143,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "dispatch":
             raw = sys.stdin.buffer.read().decode("utf-8-sig") if a.brief == "-" else Path(a.brief).read_text("utf-8-sig")
             out = api.dispatch(store, dir=str(Path(a.dir).expanduser().absolute()), brief=parse_brief(raw), files=a.file, allow=a.allow, checks=a.check, surface=a.surface,
-                               title=a.title, mode=a.mode, model=a.model, timeout_min=a.timeout, apply=not a.no_apply)
+                               title=a.title, mode=a.mode, model=a.model, timeout_min=a.timeout, apply=not a.no_apply, tools=a.tool, skills=a.skill)
         elif a.cmd == "followup":
             text = Path(a.text[1:]).read_text("utf-8-sig") if a.text.startswith("@") else a.text
             out = api.followup(store, a.task_id, text, files=a.file, checks=a.check)
