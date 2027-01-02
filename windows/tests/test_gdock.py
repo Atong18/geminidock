@@ -567,7 +567,8 @@ class TaskCase(unittest.TestCase):
         self.store = Store(Path(tempfile.mkdtemp(prefix="gdock-db-")) / "s.db")
         patches = [mock.patch.object(Bridge, "call", side_effect=AssertionError("a test must not touch the real desktop")), mock.patch.object(gemini, "app_path", lambda: Path("x")),
                    mock.patch.object(folders, "available", lambda: False), mock.patch.object(gemini, "browser_profiles", lambda: []), mock.patch.object(gemini.Ui, "ready", _quick_ready),
-                   mock.patch.object(engine, "online", lambda: True)]
+                   mock.patch.object(engine, "online", lambda: True),
+                   mock.patch.object(api, "RECOVER", 0.0), mock.patch.dict(accounts.PREFS, where="auto")]  # what most of these are about; see WebOffTests
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -3401,6 +3402,53 @@ class LeaveItAloneTests(TaskCase):
         self.assertEqual((out["state"], looks[:4], len(page.sent)), ("done", [1, 1, 1, 1], 2))
         self.assertIn("网络断了", self.events(out))
 
+    def test_a_network_check_that_is_wrong_does_not_hold_a_task_for_ever(self):
+        answers = ["做到一半"]
+        page = FakeGemini(lambda m, c: answers.pop() if answers else f"{REPORT}\n{done(m)}")
+        with mock.patch.object(engine, "online", lambda: False), mock.patch.object(engine, "QUIET", 0.5):
+            _, out = self.run_task(page)
+        self.assertEqual((out["state"], len(page.sent)), ("done", 2))
+
+    def test_who_has_dealt_with_it_is_not_called_back_at_once(self):
+        for n, state in enumerate(("needs_human", "needs_human")):
+            self.store.add(dict(task_id=f"t{n}", key=f"t{n}", dir="x", task_dir=str(self.project()), surface="app", mode="task", state=state, created=1, heartbeat=time.time() + 99, options={}))
+        threading.Timer(0.6, lambda: self.store.update("t0", state="done")).start()
+        with mock.patch.object(api, "RECOVER", 2.0):
+            self.assertEqual(api.wait(self.store, "t0", 10)["state"], "done")
+            began = time.monotonic()
+            self.assertEqual(api.wait(self.store, "t1", 10)["state"], "needs_human")
+            self.assertGreater(time.monotonic() - began, 1.9)
+            began = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.follow(self.store, ["t1"]), cli.EXIT["needs_human"])
+            self.assertGreater(time.monotonic() - began, 1.9)
+
+    def test_why_it_waits_and_what_helps(self):
+        """F5 only where that helps; a full account is not another account."""
+        for exc, hint in ((gemini.WindowStuck("新对话没有打开"), True), (gemini.WindowUnavailable("文件夹列表里没有 x"), False)):
+            page, tries = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}"), [7]
+            real = gemini.Ui.start_conversation
+
+            def start(ui, mode):
+                if tries[0]:
+                    tries[0] -= 1
+                    raise exc
+                return real(ui, mode)
+            with mock.patch.object(gemini.Ui, "start_conversation", start):
+                out = api.dispatch(self.store, dir=str(self.project(f"x = 1  # {hint}\n")), brief=BRIEF, worker=self.start(page), surface="app", files=["a.py"])
+                seen, end = set(), time.time() + 30
+                while self.store.get(out["task_id"])["state"] in ACTIVE and time.time() < end:
+                    t = self.store.get(out["task_id"])
+                    seen |= {t["message"]} if t["state"] == "needs_human" else set()
+                    time.sleep(0.01)
+            self.assertEqual((self.store.get(out["task_id"])["state"], {"F5" in m for m in seen if "会一直重试" in m}), ("done", {hint}))
+        now = time.time()
+        kv = lambda kv: accounts.View(kv, ["app"])  # noqa: E731
+        for n in range(3):
+            self.store.add(dict(task_id=f"b{n}", key=f"b{n}", dir=f"C:/p{n}", task_dir="x", surface="app", mode="task", state="running" if n < 2 else "queued", created=now + n, heartbeat=now, options={}))
+        self.store.take_lease("b2", "me")
+        self.assertEqual(self.store.claim_slot("b2", "me", lambda s: 2, kv), "app 已有 2 个任务在跑")
+
     def test_a_break_reminder_is_closed(self):
         page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
         page.dialog, page.dialog_buttons = "Time for a break?", ["Keep chatting"]
@@ -3550,6 +3598,9 @@ class ToolTests(FolderTests):
             self.assertEqual(cli.tool(self.store, a), 0)
         self.assertIn("只放行：status、list", shown.getvalue())
         self.assertEqual(api.settings(self.store)["tools"], ["helper"])
+        out = api.dispatch(self.store, dir=str(self.root), brief=BRIEF, worker=lambda t: None, tools=["helper"])  # with the browser first in line
+        task = self.store.get(out["task_id"])
+        self.assertEqual((task["surface"], store.open_choice(task)), ("app", False))
         self.assertTrue(tools.remove(self.store, "helper"))
         self.assertEqual(tools.grants(self.store), {})
 
@@ -3559,6 +3610,15 @@ class ToolTests(FolderTests):
         fine = ["/home/me/x", "/tmp/x", "https://x.com/a", "a.py", "echo a:b", str(work / "new.txt"), str(self.root / "a.py"), "--path=" + str(work / "x")]
         for arg in fine:
             tools.guard(arg, work, self.root)
+        out, home = self.root.parent / "secret.txt", Path.home()
+        out.write_text("s")
+        inside = str(work / "a.txt")
+        fine += [f"{inside};{self.root / 'a.py'}", "cd /home/me/p && ls ../q", "ls ~/no-such-folder-here && date +%Y%m%d", "-a:b", "C:no-such-file-here"]
+        for arg in fine[-5:]:
+            tools.guard(arg, work, self.root)
+        for arg in (f"{inside};{out}", f"{inside},{out}", f"{inside} {out}", f"--in={inside} --key={out}", "~/.ssh/id_rsa", "a.txt;~/x", "%USERPROFILE%\\x", f"cat {out}", f"ls {home}", "a.txt,..\\..\\x"):
+            with self.assertRaises(BadRequest, msg=arg):
+                tools.guard(arg, work, self.root)
         for arg in (str(self.root / "new.txt"), "..\\..\\x", "--path=C:/Windows/win.ini", "/Windows/win.ini", "\\\\server\\share\\x", str(work) + "2"):
             with self.assertRaises(BadRequest, msg=arg):
                 tools.guard(arg, work, self.root)
@@ -3591,6 +3651,90 @@ class ToolTests(FolderTests):
 for _name in [n for n in dir(FolderTests) if n.startswith("test_")]:
     if _name not in vars(ToolTests):
         setattr(ToolTests, _name, None)  # they say nothing about tools
+
+
+class WebOffTests(TaskCase):
+    """Out of the box, and whenever the person chose so, only the desktop app is used."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.dict(accounts.PREFS, where="app"), mock.patch.object(gemini, "browser_profiles", lambda: ["Default", "Profile 2"])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_nobody_gets_a_browser_window(self):
+        page = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}")
+        for surface in ("web:Profile 2", "web", "auto"):
+            _, out = self.run_task(page, root=self.project(f"x = 1  # {surface}\n"), surface=surface)
+            self.assertEqual((out["state"], self.store.get(out["task_id"])["surface"]), ("done", "app"), surface)
+        root = self.project("y = 1\n")  # a host that still runs the old version names one without asking here
+        with mock.patch.object(accounts, "app_only", lambda store: False):
+            out = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=lambda t: None, surface="web:Profile 2")
+        self.assertEqual(self.store.get(out["task_id"])["surface"], "web:Profile 2")
+        self.start(page)(self.store.get(out["task_id"]))
+        self.assertEqual(api.wait(self.store, out["task_id"], 40)["state"], "done")
+        self.assertEqual(self.store.get(out["task_id"])["surface"], "app")
+
+    def test_what_gemini_works_on_in_a_browser_is_finished(self):
+        for phase, followup, ends in (("wait", "", False), ("process", "x", False), ("send", "", False), ("send", "x", True)):
+            self.store.add(dict(task_id=phase + followup, key=phase + followup, dir="x", task_dir=str(self.project()), surface="web:Profile 2", mode="task", state="running", created=1, heartbeat=1,
+                                options={"followup": followup}))
+            self.store.update(phase + followup, phase=phase, round=2, conv_id="a" * 16)
+            w = engine.Worker(self.store, phase + followup, gemini.Driver("web:Profile 2", self.store, lambda: None))
+            self.assertTrue(self.store.take_lease(phase + followup, w.owner))
+            with self.assertRaises(engine.Finished) if ends else contextlib.nullcontext():
+                w._keep_off_the_web()
+            self.assertEqual(self.store.get(phase + followup)["surface"], "web:Profile 2")
+
+    def test_what_is_there_already_stays_closed(self):
+        self.store.add(dict(task_id="old", key="old", dir="x", task_dir=str(self.project()), surface="web:Profile 2", mode="task", state="done", created=1, heartbeat=1, options={}))
+        self.store.update("old", conv_id="a" * 16)
+        with self.assertRaisesRegex(GdockError, "网页端已经关闭"):
+            api.followup(self.store, "old", "再来")
+        with self.assertRaisesRegex(BadRequest, "网页端已经关闭"):
+            api.check(self.store, "web:Profile 2")
+        looked = []
+        self.assertEqual(accounts.scan(self.store, look=lambda store, surface, **kw: looked.append(surface) or {"ready": True}), 0)
+        self.assertEqual((looked, [a["surface"] for a in accounts.listing(self.store)]), (["app"], ["app"]))
+        with self.assertRaises(BadRequest):
+            mcp.check_arguments("settings", {"where": "auto"})
+        with mock.patch.object(gemini, "app_path", lambda: None), self.assertRaisesRegex(GdockError, "没有装 Gemini 桌面端"):
+            self.run_task(FakeGemini(lambda m, c: ""), surface="auto")
+
+    def test_a_dead_new_chat_button(self):
+        """Seen on 1 January 2027: it did nothing for most of an hour, and two tasks failed after three minutes each."""
+        for detour in (True, False):
+            page, real, looks = FakeGemini(lambda m, c: f"{REPORT}\n{done(m)}"), FakeBridge.call, []
+            page.conversations["1" * 16], page.current = [["old", "ok", 0]], "1" * 16
+            stuck = [True]
+
+            def items(p):
+                out = FAKE_ITEMS(p)
+                if detour:
+                    out.append({"i": len(out), "type": "link", "name": "Customize", "value": "https://gemini.google.com/customize", "rect": [0, 0, 1, 1]})
+                    p.map[len(out) - 1] = "elsewhere"
+                return out
+
+            def call(b, cmd, timeout=30, **a):
+                action = b.page.map.get(a.get("i")) if cmd == "invoke" else None
+                if action == "elsewhere":
+                    stuck[0], b.page.current = False, None
+                if action == "new" and stuck[0]:
+                    looks.append(1)
+                    stuck[0] = detour or len(looks) < 8
+                    return {}
+                return real(b, cmd, timeout, **a)
+            with self.subTest(detour=detour), _short_waits(), mock.patch.object(FakeGemini, "items", items), mock.patch.object(FakeBridge, "call", call):
+                root = self.project(f"x = 1  # {detour}\n")
+                out = api.dispatch(self.store, dir=str(root), brief=BRIEF, worker=self.start(page), files=["a.py"])
+                end, states = time.time() + 30, set()
+                while self.store.get(out["task_id"])["state"] in ACTIVE and time.time() < end:
+                    states.add(self.store.get(out["task_id"])["state"])
+                    time.sleep(0.02)
+            self.assertEqual((self.store.get(out["task_id"])["state"], len(page.sent), "needs_human" in states), ("done", 1, not detour))
+
+
+FAKE_ITEMS = FakeGemini.items
 
 
 class RemoteTests(TaskCase):

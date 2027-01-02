@@ -173,7 +173,7 @@ def guide(box: Path, tools: dict[str, dict], skills: list[str]) -> str:
 {call} <工具> <参数> <参数>
 ```
 
-参数里有引号、管道、换行或中文时，不要在命令行里写，先建一个 JSON 文件再运行，这样不会被改坏：
+参数里有引号、管道、换行、冒号（如 `-a:b`）或中文时，不要在命令行里写，先建一个 JSON 文件再运行，这样不会被改坏：
 
 ```powershell
 {call} run "<文件>.json"
@@ -202,7 +202,7 @@ def guide(box: Path, tools: dict[str, dict], skills: list[str]) -> str:
 # ---- running them ------------------------------------------------------------------------------
 
 
-_LOCAL = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\"'<>|*?\r\n]*|\\\\[^\"'<>|*?\r\n]+")
+_LOCAL = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]|(?:^|(?<=[\s;,=\"'(]))\\\\(?=[^\\])")  # where a path on this computer begins
 _UNIX = {"tmp", "home", "data", "opt", "etc", "var", "mnt", "root", "usr", "srv", "proc", "dev"}
 
 
@@ -213,18 +213,31 @@ def _within(path: str, root: Path) -> bool:
 
 def guard(arg: str, work: Path, project: Path) -> None:
     """Tools run outside the sandbox, so what Gemini may not open itself it may not have sent or overwritten by them either."""
-    found = [m.group(0) for m in _LOCAL.finditer(arg)]
-    if re.match(r"[\\/](?![\\/])", arg):  # a path on another computer, or one without the drive on this one
-        first = re.split(r"[\\/]", arg)[1]
-        drive = os.path.splitdrive(os.path.abspath(work))[0]  # the tool runs there, this process may be on another one
-        if first and first.lower() not in _UNIX and os.path.isdir(f"{drive}{os.sep}{first}"):
-            found.append(drive + arg)
-    elif ".." in re.split(r"[\\/]", arg):
-        found.append(str(work / arg))
+    starts = [m.start() for m in _LOCAL.finditer(arg)]  # one argument may hold several
+    found = [re.split(r"[\"'<>|*?\r\n]", arg[a:b])[0] for a, b in zip(starts, [*starts[1:], None])]
+    drive = os.path.splitdrive(os.path.abspath(work))[0]  # the tool runs there, this process may be on another one
+    # The whole argument, and what is listed in it. A piece of a command for another computer only counts if it is there on this one.
+    for part in {arg, *re.split(r"[\s;,=\"'()<>|]+", arg)}:
+        local, sure = "", part == arg or not re.search(r"\s", arg)
+        known = re.sub(r"%(\w+)%", lambda m: os.environ.get(m.group(1), m.group(0)), part)
+        if known != part:
+            local = str(work / known)
+        elif re.match(r"~(?:[\\/]|$)", part):
+            local = str(Path.home()) + part[1:]
+        elif re.match(r"[\\/](?![\\/])", part):  # a path on another computer, or one without the drive on this one
+            first = re.split(r"[\\/]", part)[1]
+            if first and first.lower() not in _UNIX and os.path.isdir(f"{drive}{os.sep}{first}"):
+                local = drive + part
+        elif re.match(r"[A-Za-z]:[^\\/]", part):  # relative to where that drive is
+            local, sure = str(work / part[2:]) if part[:2].lower() == drive.lower() else f"{part[:2]}{os.sep}{part[2:]}", False
+        elif ".." in re.split(r"[\\/]", part):
+            local = str(work / part)
+        if local and (sure or os.path.exists(local)):
+            found.append(local)
     for path in found:
-        path = path.strip()
+        path = path.strip(" \t;,")
         if not (_within(path, work) or _within(path, project) and os.path.exists(path)):
-            raise BadRequest(f"工具只能用这个项目文件夹里的本机文件：{path}")
+            raise BadRequest(f"工具只能用这个项目文件夹里的本机文件：{path}。要是说的是远程电脑上的路径，请写完整，如 /home/…")
 
 
 def _strings(value) -> list[str]:

@@ -110,7 +110,7 @@ def dispatch(store: Store, *, dir: str, brief: dict[str, str], files=None, allow
         (task_dir / "brief.md").write_text(text + "\n", "utf-8")
         (task_dir / "round-1.prompt.md").write_text(message, "utf-8")
         now = time.time()
-        options = {"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min or 0, "auto": asked == AUTO, "files": files, "title": title, **({"tools": tools} if tools else {}), **({"skills": skills} if skills else {})}
+        options = {"allow": allow, "checks": checks, "apply": apply, "timeout_min": timeout_min or 0, "auto": asked == AUTO and not (tools or skills), "files": files, "title": title, **({"tools": tools} if tools else {}), **({"skills": skills} if skills else {})}
         if wanted:
             options["models"] = wanted
         task, created = store.add(dict(task_id=task_id, key=key, dir=str(root), task_dir=str(task_dir), surface=surface, mode=mode, state="queued",
@@ -134,6 +134,13 @@ def _choose(store: Store, surface: str, mode: str, warnings: list[str], models: 
     """Where a new task goes. Second value: the worker picks the account when the task's turn comes."""
     known = accounts.view(store)
     fallback = known.prefs["default"] or ("web" if known.prefs["where"] == "web" else gemini.check_surface(AUTO))
+    if accounts.app_only(store):
+        if gemini.app_path() is None:
+            raise GdockError("网页端默认是关闭的，而这台电脑没有装 Gemini 桌面端。装好桌面端，或者由用户自己运行 `geminidock settings --where auto` 打开网页端")
+        if surface.startswith("web"):
+            warnings.append("网页端已经关闭，这个任务改用桌面端")
+            surface = "app"
+        fallback = "app"
     if surface != AUTO:
         plan = known.rows.get(surface, {}).get("plan")
         if plan is not None and accounts.rank(plan) == 0 and not known.free():
@@ -164,6 +171,8 @@ def followup(store: Store, task_id: str, text: str, *, files=None, checks=None, 
         raise GdockError(f"任务 {task_id} 还在进行，等它结束后再追问，或先取消")
     if not task["conv_id"]:
         raise GdockError(f"任务 {task_id} 还没有建立过 Gemini 对话，请重新派发")
+    if task["surface"].startswith("web") and accounts.app_only(store):
+        raise GdockError("网页端已经关闭，这段对话在网页端，不能追问。请重新派一个任务，会用桌面端")
     opts = {**task["options"], "followup": fingerprint}
     if checks is not None:
         opts["checks"] = _clean(checks)
@@ -258,6 +267,9 @@ def status(store: Store, task_id: str | None = None, worker=start_worker) -> dic
     return {"tasks": [summary(store, t) for t in store.recent(10)]}
 
 
+RECOVER = 90.0  # seconds a task that needs the person gets to go on by itself, for a caller that has just dealt with it
+
+
 def wait(store: Store, task_id: str, timeout_sec: float = 45, worker=start_worker) -> dict:
     """Block until the task ends, needs the person, or the time is up."""
     return wait_all(store, [task_id], timeout_sec, worker)[0]
@@ -265,14 +277,15 @@ def wait(store: Store, task_id: str, timeout_sec: float = 45, worker=start_worke
 
 def wait_all(store: Store, task_ids: list[str], timeout_sec: float = 45, worker=start_worker) -> list[dict]:
     """The same for several tasks: until all have ended, or one needs the person."""
-    end = time.monotonic() + max(0.0, timeout_sec)
+    began = time.monotonic()
+    end = began + max(0.0, timeout_sec)
     swept = 0.0
     while True:
         if time.monotonic() - swept > 10:
             swept = time.monotonic()
             sweep(store, worker)
         tasks = [ensure_worker(store, _need(store, i), worker) for i in task_ids]
-        if all(t["state"] not in ACTIVE for t in tasks) or any(t["state"] == NEEDS_HUMAN for t in tasks) or time.monotonic() >= end:
+        if all(t["state"] not in ACTIVE for t in tasks) or any(t["state"] == NEEDS_HUMAN for t in tasks) and time.monotonic() - began >= RECOVER or time.monotonic() >= end:
             return [summary(store, t, full=True) for t in tasks]
         time.sleep(0.5)
 
@@ -308,6 +321,10 @@ def revert(store: Store, task_id: str) -> dict:
 
 def check(store: Store, surface: str = "auto") -> dict:
     """Look at the environment without sending anything."""
+    if accounts.app_only(store):
+        if gemini.check_surface(surface).startswith("web") and surface != AUTO:
+            raise BadRequest("网页端已经关闭，只用桌面端")
+        surface = "app"
     surface = gemini.check_surface(surface) if surface != AUTO else accounts.view(store).prefs["default"] or gemini.check_surface(AUTO)
     out = {"surface": surface, "bridge": BRIDGE_EXE.exists(), "app": str(gemini.app_path() or ""), "browser": str(gemini.browser_path() or ""), "state_dir": str(STATE_DIR)}
     if not out["bridge"]:

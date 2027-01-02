@@ -64,6 +64,7 @@ _CODE_BUTTONS = _names("Copy code", "Download code", "复制代码", "下载代�
 _ACTIONS = _names("Response actions", "Copy response", "回答操作", "复制回答", "複製回覆", "复制回复")
 
 _CONV = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([0-9a-f]{8,})")
+_SIDE_PAGE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?(?:customize|library|mystuff|search)\b")
 _ACCOUNT = re.compile(r"^Google (?:[账帐][号户]|帳[號戶]|Account)\s*[：:].*?\(([^()\s]+@[^()\s]+)\)(.*)", re.S)
 MODEL_WORDS = re.compile(r"hydrogen|helium|neon|carbon|氢|氦|霓虹|碳", re.I)
 _MODEL = re.compile(r"(?:mode picker, currently|模式选择器，当前(?:模式|设置)为|模式挑選器，目前(?:模式|設定)為)(.+)", re.I)
@@ -123,6 +124,7 @@ class Page:
     send: int | None = None
     stop: int | None = None
     new_chat: int | None = None
+    side_page: int | None = None  # a link to another page of Gemini, no conversation
     task_button: int | None = None
     chat_button: int | None = None
     folder_button: int | None = None  # desktop app, Task mode: opens the list of connected folders, and shows what is chosen
@@ -383,6 +385,8 @@ def read_page(items: list[dict]) -> Page:
         if kind == "link":
             if label in NEW_CHAT:
                 page.new_chat = i
+            elif _SIDE_PAGE.search(o.get("value", "")):
+                page.side_page = i
             cid = conversation_id(o.get("value", ""))
             if cid:
                 page.conversations.setdefault(cid, i)

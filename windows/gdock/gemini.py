@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from .bridge import Bridge, BridgeDead, BridgeError
-from .errors import AccountBlocked, BadRequest, GdockError, NeedsHuman, NoAnswer, NoModel, NoTaskMode, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
+from .errors import AccountBlocked, BadRequest, GdockError, NeedsHuman, NoAnswer, NoModel, NoTaskMode, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowStuck, WindowUnavailable
 from .page import Page, read_page
 from .protocol import FILE_TO_RELAY, as_file, whose
 from .store import STATE_DIR, Store
@@ -592,7 +592,7 @@ class Ui:
             page = self.read()
             if page.editor is None and not (page.generating and page.conv_id):
                 detail = f"url={page.url or '无'} editor={page.editor is not None} account={bool(page.account)} turns={len(page.turns)} gen={page.generating} covered={page.covered_by is not None}"
-                raise WindowUnavailable(f"{self.surface} 的 Gemini 页面没有加载出来（{detail}）")
+                raise WindowStuck(f"{self.surface} 的 Gemini 页面没有加载出来（{detail}）")
         if page.unsupported and self.surface == "app":
             # Seen on 1 January 2027: another page of the app, with a search box. The app has no extensions, so this is never about one.
             if self.in_use():
@@ -601,7 +601,7 @@ class Ui:
                 self.bridge.call("invoke", i=page.new_chat)
             page = self.until(lambda p: loaded(p) and not p.unsupported, 15)
             if page is None:
-                raise WindowUnavailable("Gemini 桌面端停在认不出的页面上，稍后再试")
+                raise WindowStuck("Gemini 桌面端停在认不出的页面上，稍后再试")
             return self.ready()
         if page.unsupported:
             raise UnsupportedLayout(f"{self.surface} 的账号（{page.account_label or '未知'}）用的是 Gemini 新界面，要先在这个浏览器用户里装一次 GeminiDock Helper 扩展（chrome://extensions 打开开发者模式，加载 {EXTENSION}）。没装之前请用别的账号")
@@ -677,7 +677,17 @@ class Ui:
                 if not blank(page):
                     page = self.until(blank, 10)
             if page is None:
-                raise WindowUnavailable("新对话没有打开")
+                page = self.read()
+                if page.side_page is not None and not self.in_use():
+                    # Seen on 1 January 2027: pressing "New chat" did nothing for most of an hour. Another page first, as a person would try.
+                    self.bridge.call("invoke", i=page.side_page)
+                    self.until(lambda p: not p.conv_id and not p.turns, 5)
+                    page = self.read()
+                    if page.new_chat is not None:
+                        self.bridge.call("invoke", i=page.new_chat)
+                        page = self.until(blank, 15) or self.read()
+                if not blank(page):
+                    raise WindowStuck(f"新对话没有打开（窗口停在 {page.url.rpartition('gemini.google.com')[2][:60] or '空白页'}{'，弹窗：' + page.dialog[:60] if page.dialog else ''}{'，正在生成' if page.generating else ''}）")
             if page.covered_by is not None:
                 self._close_sidebar(page)
             page = self.until(lambda p: p.task_button is not None or _has_interrupt(p), 6) or self.read()

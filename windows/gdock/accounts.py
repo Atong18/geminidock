@@ -26,7 +26,7 @@ YIELD_FOR = 180.0  # how long new tasks keep out of a window the person was seen
 
 # What the person chose. `default` is a window and `account` who was signed in there at that time: it is the
 # account that counts, so its other windows do too, and the same window does not once someone else signs in.
-PREFS = {"default": "", "account": "", "where": "auto", "rotate": "first", "together": False, "parallel": 3, "models": [], "free": False, "remote": False}
+PREFS = {"default": "", "account": "", "where": "app", "rotate": "first", "together": False, "parallel": 3, "models": [], "free": False, "remote": False}
 WHERE = {"auto": "网页优先，没有网页可用再用桌面应用", "app-first": "桌面应用优先，再用网页", "web": "只用网页", "app": "只用桌面应用"}
 ROTATE = {"first": "默认账号优先，用不了才换别的", "turns": "所有可用账号轮流（容易被 Google 当成多号刷量）", "only": "只用默认账号"}
 MOST_PARALLEL = 15  # Google lets one account have this many tasks at work, https://support.google.com/gemini/answer/17094507
@@ -148,17 +148,21 @@ class View:
             out = dict(sorted(out.items(), key=lambda i: self.used.get(i[1][1], 0.0)))  # whoever has waited longest
         return {s: v for s, v in out.items() if not self.yielding(s)} or out
 
+    def in_reach(self) -> list[str]:
+        """The windows that may be used at all, and so may be opened to look at them."""
+        return [s for s in self.names if s == "app"] if self.prefs["where"] == "app" else self.names
+
     def unscanned(self) -> list[str]:
         """Profiles that were added, or where someone else signed in, since the last scan."""
         def new(r: dict) -> bool:
             return not r.get("scanned") or bool(r.get("enrolled")) and self.stranger(r)
-        return [s for s in self.names if s not in self.off and new(self.rows.get(s, {}))] if self.managed else []
+        return [s for s in self.in_reach() if s not in self.off and new(self.rows.get(s, {}))] if self.managed else []
 
     def listing(self, busy: list[str]) -> list[dict]:
         """Every account, the best plan on top. `busy` holds the surface of every running task."""
         owner = {a: s for s, (_, a) in self.choices("chat").items()}
         out = []
-        for s in self.names:
+        for s in self.in_reach():
             r = self.rows.get(s, {})
             state = self.why_not(s, "chat") or self.passed_over(s)
             if not state and owner.get(r["account"], s) != s:
@@ -172,6 +176,10 @@ class View:
 
 def view(store: Store) -> View:
     return View(store.kv_all("account"), surfaces())
+
+
+def app_only(store: Store) -> bool:
+    return {**PREFS, **json.loads(store.kv_get("account-prefs") or "{}")}["where"] == "app"
 
 
 def _busy(store: Store) -> list[str]:
@@ -403,7 +411,7 @@ def scan(store: Store, budget: float = float("inf"), look=inspect, progress=lamb
         began = time.time()
         store.kv_set("account-scan", str(began))
     v = view(store)
-    todo = [s for s in v.names if s not in v.off and v.rows.get(s, {}).get("scanned", 0) < began]
+    todo = [s for s in v.in_reach() if s not in v.off and v.rows.get(s, {}).get("scanned", 0) < began]
     looks, busy = 0, []
     while todo and (not looks or time.monotonic() + (SCAN_ONE if limited else 0) <= end):
         surface = todo.pop(0)

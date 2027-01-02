@@ -214,13 +214,13 @@ class Store:
             mine, open_to_me = options(me), free(me)
             if not mine:
                 return NO_ACCOUNT
+            if not open_to_me:
+                return "、".join(f"{s} 已有 {slots(s)} 个任务在跑" for s in mine)
             if view and not view.prefs["together"]:  # Google takes several accounts at work on one computer for pooling
                 running = [(t["surface"], account(t)) for t in busy if t["state"] == RUNNING]
                 open_to_me = {s: v for s, v in open_to_me.items() if all(s == w or bool(a) and a == mine[s][1] for w, a in running)}
                 if not open_to_me:
                     return "一次只用一个账号，另一个账号上的任务结束后再开始"
-            if not open_to_me:
-                return "、".join(f"{s} 已有 {slots(s)} 个任务在跑" for s in mine)
 
             def rival(t: dict) -> bool:
                 """Came first, could start right now, and wants something this task wants."""

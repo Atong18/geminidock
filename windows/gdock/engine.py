@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 from . import accounts, folders, tools
-from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer, NoModel, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowUnavailable
+from .errors import AccountChanged, GdockError, LeaseLost, NeedsHuman, NoAnswer, NoModel, ScreenLocked, SendUncertain, UnsupportedLayout, UserBusy, WindowBusy, WindowStuck, WindowUnavailable
 from . import gemini
 from .gemini import Driver
 from .protocol import Answer, copy_note, folder_file, folder_message, next_message, parse_answer, report_status, whose
@@ -310,11 +310,13 @@ class Worker:
                         failures, human_since = 0, 0.0
                         continue
                     self.say(f"{exc}（第 {failures} 次，自动重试）")
-                    if failures >= MAX_WINDOW_FAILURES and task["phase"] == "wait":  # Gemini has its message and goes on without the window
+                    if failures >= MAX_WINDOW_FAILURES and (task["phase"] == "wait" or self.driver.surface == "app"):
+                        # Gemini has its message and goes on without the window, or there is only this one window to send it from.
                         human_since = human_since or began
                         if time.time() - human_since > HUMAN_WAIT:
                             raise Finished("failed", str(exc), exc.code) from exc
-                        self.set(state=NEEDS_HUMAN, message=f"看不到 Gemini 里的这段对话，Gemini 可能还在做，没有停它：{exc}")
+                        self.set(state=NEEDS_HUMAN, message=f"看不到 Gemini 里的这段对话，Gemini 可能还在做，没有停它：{exc}" if task["phase"] == "wait" else
+                                 f"消息还没有发出，会一直重试：{exc}" + ("。Gemini 桌面端卡住了，在它的窗口里按 F5 重新载入，任务会自动继续" if isinstance(exc, WindowStuck) else ""))
                         self.sleep(30)
                         self._extend(began)
                         continue
@@ -372,7 +374,21 @@ class Worker:
             self.say("到时限了，但 Gemini 还在做，等它做完")
         return True
 
+    def _keep_off_the_web(self) -> None:
+        """The person uses the desktop app only. Whoever named a browser window all the same gets the app."""
+        task = self.task()
+        if not accounts.app_only(self.store) or not task["surface"].startswith("web"):
+            return
+        if not nothing_sent(task):
+            if task["phase"] != "send" or not task["options"].get("followup"):
+                return  # Gemini is at work on it there, so let it finish
+            raise Finished("failed", "网页端已经关闭，这段对话在网页端，不能接着做。请重新派一个任务，会用桌面端。", "web_off")
+        self.say("网页端已经关闭，改用桌面端")
+        self.driver.surface = "app"
+        self.set(surface="app")
+
     def _wait_turn(self) -> None:
+        self._keep_off_the_web()
         tick, stuck, looked = time.time(), 0.0, time.time()
         while True:
             task = self.task()
@@ -803,8 +819,16 @@ class Worker:
         return raw[:200_000].decode("utf-8-sig", "replace").strip()
 
     def _offline(self) -> bool:
-        """Is the network down? Then nothing is sent and nothing pressed; the caller looks again later."""
+        """Is the network down? Then nothing is sent and nothing pressed; the caller looks again later. Not for ever: it may
+        only be this program that gets no connection."""
+        since = self.task()["counters"].get("offline_since", 0)
         if online():
+            if since:
+                self.set(counters={**self.task()["counters"], "offline_since": 0})
+            return False
+        if not since:
+            self.set(counters={**self.task()["counters"], "offline_since": time.time()})
+        elif time.time() - since > QUIET:
             return False
         self.say("网络断了，等它恢复，先不动 Gemini")
         self.sleep(15)
@@ -824,7 +848,7 @@ class Worker:
             return
         if self._offline():
             return
-        self.set(counters={**c, "retry_at": 0, "outages": tries + 1})
+        self.set(counters={**self.task()["counters"], "retry_at": 0, "outages": tries + 1})
         self._next_round("刚才 Gemini 的服务中断了。从停下的地方接着做，把剩下的做完。" if in_folder(self.task()) else
                          "The service was interrupted. Continue from where you stopped and complete the task. Do not repeat blocks that were already complete; send again in full any block that was cut off.", keep_span=True)
 

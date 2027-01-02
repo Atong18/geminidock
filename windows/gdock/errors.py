@@ -17,6 +17,10 @@ class WindowUnavailable(GdockError):
     code = "window_unavailable"
 
 
+class WindowStuck(WindowUnavailable):
+    """The window is there but does not do what it is told. Loading its page anew may help."""
+
+
 class WindowBusy(WindowUnavailable):
     """Another task is using the window. Nothing is wrong with it."""
 

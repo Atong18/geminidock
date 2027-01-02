@@ -30,7 +30,7 @@ Gemini 看不到你和用户的对话，所以 background / goal / scope / accep
 - 自己运行输出很长的命令时，写进文件，只看结尾。
 账号默认自动分配：先照用户自己的设置（默认账号、网页还是桌面应用、怎么轮换），再按套餐高低挑空闲的，会避开用户正在用的窗口。用户没有点名账号时不要填 surface；结果里有 skipped_accounts 就告诉用户哪些账号用不了。
 账号的问题自己处理，不要停下来让用户挑：提示要重新扫描就调用 accounts(rescan=true) 再派；用户点名的账号用不了，而 accounts 里还有可用的，就不填 surface 直接派，事后说明换成了哪个、为什么。只有用户说过只能用那个账号，或者一个可用的都没有时才问。
-用户说以后默认用哪个账号、只用网页端、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
+网页端默认是关闭的，桌面端打不开时也不要改用网页端；要打开，请用户自己运行 geminidock settings --where auto。用户说以后默认用哪个账号、轮流用之类的，用 settings 改；只是这一次点名账号就填 surface，不要改设置。
 Gemini 自己用不了用户的技能和 MCP。这件活要用时，在 dispatch 里写 skills（技能名）和 tools（用户放行过的本机工具，见 settings 返回的 tools），它就能在任务里直接用，不用你代跑。没放行的工具，告诉用户可以运行 geminidock tool 放行，不要替他放行。
 一件活派成一个任务还是拆成几个，由你按情况决定，不用问用户。每个任务是一条单独的对话，判断时看这几点：
 - 几份互不相关、各自又不小，或者放在一起上下文会乱，就拆开，每份的任务书只写它要用的。小活、要改同一个文件的、后一步要用前一步结果的，就放在一个任务里，或者做完再用 followup 接着做。
@@ -61,7 +61,7 @@ TOOLS = [
         "files": {**_LIST, "description": "随任务附上的文件，相对路径或通配，如 src/parser.py、tests/**/*.py"},
         "allow": {**_LIST, "description": "只允许写入这些路径或通配；不填则项目内都可以，但同一个项目的别的任务要等它做完。互不重叠的任务可以同时跑"},
         "checks": {**_LIST, "description": "写入改动后在项目目录运行的验收命令，如 python -m pytest -q tests/test_parser.py"},
-        "surface": {**_STR, "description": "auto（默认，自动选套餐最高的空闲账号）、app（桌面端）、web（网页端）、web:<浏览器用户目录>（指定账号，如 web:Profile 2）"},
+        "surface": {**_STR, "description": "不要填。默认只用桌面端（app）；网页端由用户自己打开后，才能填 web 或 web:<浏览器用户目录>"},
         "mode": {"type": "string", "enum": ["task", "chat"], "description": "task 为任务模式（默认，思考更久）；chat 为普通对话，适合小活"},
         "model": {**_STR, "description": "指定模型，如 Carbon、Neon、Helium、Hydrogen；可用逗号写备选顺序，如 Carbon,Neon。不填则用用户设置的（默认 Carbon,Neon）"},
         "apply": {"type": "boolean", "description": "false 表示只保存提案，不写入项目"},
@@ -83,7 +83,6 @@ TOOLS = [
         "disable": {**_LIST, "description": "不再参与自动分配"}}),
     _tool("settings", "查看或修改用户的设置，不填参数就只查看。对之后所有没有点名账号的任务生效，所以只在用户要求时修改。返回里 next 是下一个任务会用的账号，note 是默认账号用不了的原因。", {
         "default": {**_STR, "description": "默认账号：邮箱或名字的一部分（如 anna）、app、web:Profile 2；auto 为不固定"},
-        "where": {"type": "string", "enum": list(WHERE), "description": "；".join(f"{k} {v}" for k, v in WHERE.items())},
         "rotate": {"type": "string", "enum": list(ROTATE), "description": "；".join(f"{k} {v}" for k, v in ROTATE.items())},
         "parallel": {"type": "integer", "minimum": 1, "maximum": 15, "description": "桌面端一个账号同时跑几个任务，默认 3，Google 的上限是 15"},
         "together": {"type": "boolean", "description": "几个账号能不能同时跑任务，默认 false：一次只用一个账号"},

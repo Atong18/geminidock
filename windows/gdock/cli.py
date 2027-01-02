@@ -6,6 +6,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def show_accounts(out: dict) -> None:
 
 def follow(store: Store, task_ids: list[str]) -> int:
     """Wait for all of them. A person at a terminal sees the progress; an agent that runs this in the background gets only the outcome."""
-    live, last = sys.stderr.isatty(), {}
+    live, last, began = sys.stderr.isatty(), {}, time.monotonic()
     while True:
         outs = api.wait_all(store, task_ids, 5)
         for out in outs:
@@ -41,7 +42,7 @@ def follow(store: Store, task_ids: list[str]) -> int:
                 last[out["task_id"]] = out["message"]
                 print(f"[{out['elapsed_sec']:>4}s] {out['title'] + ' ' if len(outs) > 1 else ''}{out['state']}: {out['message']}", file=sys.stderr, flush=True)
         stuck = [o for o in outs if o["state"] == NEEDS_HUMAN]
-        if stuck:
+        if stuck and time.monotonic() - began >= api.RECOVER:
             for out in stuck:
                 print(f"{out['title']}（{out['task_id']}）需要用户处理：{out['message']}", file=sys.stderr)
             print(f"处理后任务会自动继续，用 wait {' '.join(task_ids)} 接着看。", file=sys.stderr)
